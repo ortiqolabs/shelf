@@ -67,6 +67,19 @@ def test_library_groups_show_folders_and_seasons():
     assert detail.json()["show"]["title"] == "Severance"
 
 
+def test_library_skips_trailers_samples_and_extras():
+    make_file("Blind Game (2026) 2160p/Blind Game (2026) 2160p.mkv")
+    make_file("Blind Game (2026) 2160p/Trailers/Blind Game (2026)-trailer.mkv")
+    make_file("Blind Game (2026) 2160p/Sample/sample.mkv")
+    make_file("Other Film (2026)-trailer.mkv")
+    make_file("Other Film (2026)-sample.mkv")
+    make_file("Other Film (2026).mkv")
+    body = TestClient(web.app).get("/api/library").json()
+    titles = sorted(m["title"] for m in body["movies"])
+    assert titles == ["Blind Game", "Other Film"]
+    assert len(body["movies"]) == 2
+
+
 def test_root_episode_files_form_a_show():
     make_file("Severance.S01E01.mp4")
     make_file("Severance.S01E02.mp4")
@@ -158,6 +171,20 @@ def test_settings_app_fields_validate_and_persist():
 
     assert settings.app_settings()["player"] == "inbuilt"
 
+    for value, expected in (
+        ("100.64.1.2:5000", "http://100.64.1.2:5000"),
+        ("192.168.1.11:7020", "http://192.168.1.11:7020"),
+        ("http://192.168.1.11:5000/", "http://192.168.1.11:5000"),
+        ("https://shelf.example.com", "https://shelf.example.com"),
+        ("[fd00::1]:5000", "http://[fd00::1]:5000"),
+        ("raspi.local:5000", "http://raspi.local:5000"),
+    ):
+        saved = client.put("/api/settings", json={"serverUrl": value})
+        assert saved.status_code == 200, value
+        assert saved.json()["serverUrl"] == expected
+    for bad in ("http://", "http://host:99999", "http://user:pass@host", "ftp://10.0.0.2"):
+        assert client.put("/api/settings", json={"serverUrl": bad}).status_code == 400, bad
+
 
 def test_default_player_is_vlc():
     assert settings.app_settings()["player"] == "vlc"
@@ -212,6 +239,27 @@ def test_thumbnail_404_without_ffmpeg(monkeypatch):
     _, file_id = make_file("Film.mkv")
     monkeypatch.setattr(media, "ffmpeg_bin", lambda: None)
     assert TestClient(web.app).get(f"/api/thumb/{file_id}.jpg").status_code == 404
+
+
+def test_rt_search_parser_and_original_language():
+    page = """
+    <search-page-media-row release-year="2010" start-year="" tomatometer-score="87" tomatometer-sentiment="POSITIVE">
+      <a href="https://www.rottentomatoes.com/m/inception"><img alt="Inception"></a>
+      <a data-qa="info-name" href="https://www.rottentomatoes.com/m/inception">Inception</a>
+    </search-page-media-row>
+    <search-page-media-row release-year="2020" start-year="" tomatometer-score="40">
+      <a data-qa="info-name" href="https://www.rottentomatoes.com/m/inception_other">Inception</a>
+    </search-page-media-row>
+    """
+    assert media._parse_rt_search(page, "Inception", 2010) == "87%"
+    assert media._parse_rt_search(page, "Inception", 2020) == "40%"
+    assert media._parse_rt_search(page, "Something Else", 2010) is None
+    assert media._parse_rt_search("no rows", "Inception", 2010) is None
+
+    meta = media._empty_metadata()
+    media._apply_detail(meta, {"original_language": "hi", "overview": "x"}, "movie")
+    assert meta["originalLanguage"] == "hi"
+    assert meta["rtRating"] is None
 
 
 def test_updater_version_comparison():

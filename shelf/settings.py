@@ -65,11 +65,25 @@ def validate_app(payload: dict[str, Any]) -> dict[str, Any]:
             raise SettingsError("Player must be VLC or inbuilt")
         updates["player"] = payload["player"]
     if "serverUrl" in payload:
-        url = str(payload["serverUrl"] or "").strip().rstrip("/")
+        url = str(payload["serverUrl"] or "").strip()
         if url:
+            # a bare IP, IPv6 literal or host:port is treated as http://
+            if "://" not in url:
+                url = "http://" + url
+            url = url.rstrip("/")
+            if len(url) > 300 or any(c.isspace() for c in url):
+                raise SettingsError("Server URL cannot contain spaces or be too long")
             parsed = urlparse(url)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc or any(c.isspace() for c in url):
-                raise SettingsError("Server URL should start with http:// or https://")
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise SettingsError("Server URL should be an http(s) address, IP or hostname")
+            try:
+                port = parsed.port
+            except ValueError:
+                raise SettingsError("Server URL has an invalid host or port") from None
+            if not parsed.hostname or port == 0 or parsed.hostname.startswith(".") or parsed.hostname.endswith("."):
+                raise SettingsError("Server URL has an invalid host or port")
+            if ":" not in parsed.hostname and not re.fullmatch(r"[A-Za-z0-9._~-]+", parsed.hostname):
+                raise SettingsError("Server URL has an invalid host or port")
             if parsed.username or parsed.password:
                 raise SettingsError("Server URL cannot include a username or password")
             url = url[:300]

@@ -39,8 +39,12 @@
 .rail-nav {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
 }
+.rail-nav::-webkit-scrollbar { display: none; }
 
 a.ghost {
   color: var(--text);
@@ -53,7 +57,7 @@ a.ghost:hover { color: var(--text); }
   align-items: center;
   gap: 13px;
   width: 100%;
-  min-height: 50px;
+  min-height: 46px;
   padding: 0 13px;
   color: var(--muted);
   background: transparent;
@@ -67,6 +71,8 @@ a.ghost:hover { color: var(--text); }
   transition: color 160ms var(--ease), background-color 160ms var(--ease),
               border-color 160ms var(--ease);
 }
+
+.rail-link span { white-space: nowrap; }
 
 .rail-link svg {
   width: 21px;

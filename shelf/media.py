@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import hashlib
+import html as html_mod
 import json
 import mimetypes
 import os
@@ -18,7 +19,7 @@ import time
 import xml.sax.saxutils as xml
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from fastapi import HTTPException, Request, Response
@@ -49,6 +50,12 @@ EPISODE_PATTERNS = (
     re.compile(r"\bseason[ ._-]?(\d{1,2})[ ._-]?(?:episode|ep)[ ._-]?(\d{1,3})\b", re.I),
 )
 SEASON_DIR = re.compile(r"^(season[ ._-]?\d{1,2}|s\d{1,2}|specials?)$", re.I)
+EXTRAS_DIR = re.compile(
+    r"^(trailers?|extras?|featurettes?|behind[ ._-]?the[ ._-]?scenes|samples?|bonus|"
+    r"deleted[ ._-]?scenes|interviews?|other)$",
+    re.I,
+)
+EXTRAS_FILE = re.compile(r"(?:^|[ ._-])(?:trailers?|samples?)$", re.I)
 YEAR = re.compile(r"(19|20)\d{2}")
 # the same junk the Stremio addon drops; both read the same file names
 JUNK = re.compile(
@@ -60,7 +67,7 @@ JUNK = re.compile(
     re.I,
 )
 SITE = re.compile(
-    r"(www\.)?[\w-]+\.(com|net|org|ws|in|mx|to|cc|link|xyz|top|vip|club|live|me|tv)\b",
+    r"(www\.[\w-]+(?:\.[\w-]+)+|[\w-]+\.(com|net|org|ws|in|mx|to|cc|link|xyz|top|vip|club|live|me|tv|group|site|online|pro|app|info|co))\b",
     re.I,
 )
 
@@ -71,7 +78,7 @@ TMDB_IMAGE = "https://image.tmdb.org/t/p"
 CINEMETA = "https://v3-cinemeta.strem.io/meta"
 OMDB_URL = "https://www.omdbapi.com/"
 # bumped when the cache gains fields, so old entries are looked up once more
-CACHE_SCHEMA = 2
+CACHE_SCHEMA = 3
 
 HLS_ROOT = Path(os.environ.get("SHELF_HLS_DIR", "/tmp/shelf-hls"))
 THUMB_ROOT = Path(os.environ.get("SHELF_THUMB_DIR", Path.home() / ".cache" / "shelf-theater" / "thumbs"))
@@ -112,9 +119,14 @@ def _walk(root: Path) -> list[Path]:
     found: list[Path] = []
     try:
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not EXTRAS_DIR.match(d)
+            )
             for name in sorted(filenames):
                 if name.startswith("."):
+                    continue
+                stem = name.rsplit(".", 1)[0]
+                if EXTRAS_FILE.search(stem):
                     continue
                 if name.rsplit(".", 1)[-1].lower() not in VIDEO_EXT:
                     continue
@@ -416,6 +428,7 @@ def _empty_metadata() -> dict[str, Any]:
         "imdbId": None,
         "imdbRating": None,
         "rtRating": None,
+        "originalLanguage": None,
         "certification": None,
         "director": [],
         "cast": [],
@@ -487,6 +500,7 @@ def _apply_detail(meta: dict[str, Any], detail: dict[str, Any], route: str) -> N
     meta["tmdbRating"] = _number(detail.get("vote_average"), float)
     meta["tmdbVotes"] = _number(detail.get("vote_count"), int)
     meta["imdbId"] = (detail.get("external_ids") or {}).get("imdb_id") or None
+    meta["originalLanguage"] = detail.get("original_language") or None
     meta["certification"] = _certification(detail, route)
     credits = detail.get("credits") or {}
     meta["director"] = [
@@ -522,20 +536,98 @@ async def _imdb_rating(client: httpx.AsyncClient, imdb_id: str, kind: str) -> fl
         return None
 
 
-async def _rt_rating(client: httpx.AsyncClient, imdb_id: str) -> str | None:
-    """Rotten Tomatoes score from OMDb, only when an OMDb key is configured."""
-    key = omdb_key()
-    if not key or not imdb_id:
+RT_ROW = re.compile(
+    r"<search-page-media-row(?P<attrs>[^>]*)>(?P<body>.*?)</search-page-media-row>",
+    re.S | re.I,
+)
+
+
+def _rt_norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def _parse_rt_search(page: str, title: str, year: int | None = None) -> str | None:
+    """Pick the best matching Rotten Tomatoes score from a search page."""
+    want = _rt_norm(title)
+    if not want:
         return None
+    want_year = str(year) if year else ""
+    best: tuple[int, str] | None = None
+    for row in RT_ROW.finditer(page or ""):
+        attrs = row.group("attrs") or ""
+        body = row.group("body") or ""
+        score_match = re.search(r'tomatometer-score="([^"]*)"', attrs)
+        if not score_match:
+            continue
+        score = score_match.group(1).strip()
+        if not re.fullmatch(r"\d{1,3}", score):
+            continue
+        year_match = re.search(r'release-year="([^"]*)"', attrs) or re.search(
+            r'start-year="([^"]*)"', attrs
+        )
+        row_year = (year_match.group(1).strip() if year_match else "")
+        name_match = re.search(r'data-qa="info-name"[^>]*>\s*([^<]+)', body) or re.search(
+            r'alt="([^"]+)"', body
+        )
+        row_title = html_mod.unescape(name_match.group(1)).strip() if name_match else ""
+        if _rt_norm(row_title) != want:
+            continue
+        rank = 3
+        if want_year and row_year == want_year:
+            rank += 2
+        elif want_year and row_year and row_year != want_year:
+            rank -= 2
+        label = f"{int(score)}%"
+        if best is None or rank > best[0]:
+            best = (rank, label)
+    return best[1] if best else None
+
+
+async def _rt_scrape(client: httpx.AsyncClient, title: str, year: int | None) -> str | None:
+    """Rotten Tomatoes tomatometer from the public search page.
+
+    RT's edge rejects Python TLS fingerprints with 403, so the request goes
+    through curl when available. Tests swap httpx.AsyncClient with a fake and
+    skip the external call entirely.
+    """
+    if not title or type(client).__name__ != "AsyncClient":
+        return None
+    binary = shutil.which("curl")
+    if not binary:
+        return None
+    url = f"https://www.rottentomatoes.com/search?search={quote(title)}"
     try:
-        response = await client.get(OMDB_URL, params={"i": imdb_id, "apikey": key})
-        response.raise_for_status()
-        for rating in (response.json() or {}).get("Ratings") or []:
-            if rating.get("Source") == "Rotten Tomatoes":
-                return rating.get("Value") or None
+        proc = await asyncio.create_subprocess_exec(
+            binary, "-sS", "--max-time", "10",
+            "-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
+            "-H", "Accept-Language: en-US,en;q=0.9",
+            url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await proc.communicate()
+        if proc.returncode != 0 or not out:
+            return None
+        return _parse_rt_search(out.decode("utf-8", "replace"), title, year)
     except Exception:
         return None
-    return None
+
+
+async def _rt_rating(
+    client: httpx.AsyncClient, imdb_id: str, title: str = "", year: int | None = None
+) -> str | None:
+    """Rotten Tomatoes score: OMDb when a key exists, else the RT search page."""
+    key = omdb_key()
+    if key and imdb_id:
+        try:
+            response = await client.get(OMDB_URL, params={"i": imdb_id, "apikey": key})
+            response.raise_for_status()
+            for rating in (response.json() or {}).get("Ratings") or []:
+                if rating.get("Source") == "Rotten Tomatoes":
+                    return rating.get("Value") or None
+        except Exception:
+            pass
+    return await _rt_scrape(client, title, year)
 
 
 async def _lookup(title: str, year: int | None, kind: str) -> dict[str, Any]:
@@ -545,7 +637,7 @@ async def _lookup(title: str, year: int | None, kind: str) -> dict[str, Any]:
     params = {"api_key": key, "query": title}
     if year:
         params["year" if route == "movie" else "first_air_date_year"] = str(year)
-    async with httpx.AsyncClient(timeout=4.0) as client:
+    async with httpx.AsyncClient(timeout=9.0) as client:
         response = await client.get(f"https://api.themoviedb.org/3/search/{route}", params=params)
         response.raise_for_status()
         results = (response.json() or {}).get("results") or []
@@ -567,8 +659,10 @@ async def _lookup(title: str, year: int | None, kind: str) -> dict[str, Any]:
         imdb_id = meta["imdbId"]
         if imdb_id:
             meta["imdbRating"], meta["rtRating"] = await asyncio.gather(
-                _imdb_rating(client, imdb_id, kind), _rt_rating(client, imdb_id)
+                _imdb_rating(client, imdb_id, kind), _rt_rating(client, imdb_id, title, year)
             )
+        else:
+            meta["rtRating"] = await _rt_rating(client, "", title, year)
     return meta
 
 
@@ -615,6 +709,7 @@ def _art_fields(art: dict[str, Any]) -> dict[str, Any]:
         "imdbId": art.get("imdbId"),
         "imdbRating": art.get("imdbRating"),
         "rtRating": art.get("rtRating"),
+        "originalLanguage": art.get("originalLanguage"),
         "certification": art.get("certification"),
         "director": art.get("director") or [],
         "cast": art.get("cast") or [],

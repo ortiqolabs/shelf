@@ -16,7 +16,7 @@
     shows: [],
     playables: new Map(),
     showsById: new Map(),
-    view: "movies",
+    view: "home",
     query: "",
     profiles: [],
     avatars: [],
@@ -85,19 +85,12 @@
     profileCancel: $("profile-cancel"),
     profileSubmit: $("profile-submit"),
     profileStatus: $("profile-status"),
-    hero: $("hero"),
-    heroArt: $("hero-art"),
-    heroKind: $("hero-kind"),
-    heroTitle: $("hero-title"),
-    heroFacts: $("hero-facts"),
-    heroGenres: $("hero-genres"),
-    heroOverview: $("hero-overview"),
-    heroRatings: $("hero-ratings"),
-    heroPlay: $("hero-play"),
-    heroPlayLabel: $("hero-play-label"),
-    heroList: $("hero-list"),
-    heroTrailer: $("hero-trailer"),
-    heroDetail: $("hero-detail"),
+    banner: $("banner"),
+    bannerTrack: $("banner-track"),
+    bannerDots: $("banner-dots"),
+    bannerPrev: $("banner-prev"),
+    bannerNext: $("banner-next"),
+    homeRows: $("home-rows"),
     detailLayer: $("detail-layer"),
     detail: $("detail"),
     detailArt: $("detail-art"),
@@ -218,15 +211,62 @@
 
   function ratingEntries(item) {
     const entries = [];
-    if (item.tmdbRating) entries.push(["TMDB", item.tmdbRating.toFixed(1)]);
-    if (item.imdbRating) entries.push(["IMDb", item.imdbRating.toFixed(1)]);
     if (item.rtRating) entries.push(["RT", item.rtRating]);
+    if (item.tmdbRating) entries.push(["TMDB", item.tmdbRating.toFixed(1)]);
     return entries;
   }
 
   function badgeRating(item) {
-    const value = item.imdbRating || item.tmdbRating;
-    return value ? value.toFixed(1) : "";
+    if (item.rtRating) return String(item.rtRating);
+    return item.tmdbRating ? item.tmdbRating.toFixed(1) : "";
+  }
+
+  const LANG_ALIASES = {
+    en: "en", eng: "en", english: "en",
+    hi: "hi", hin: "hi", hindi: "hi",
+    mr: "mr", mar: "mr", marathi: "mr",
+  };
+
+  function langCode(value) {
+    const raw = String(value || "").trim().toLowerCase();
+    if (!raw) return "";
+    if (LANG_ALIASES[raw]) return LANG_ALIASES[raw];
+    const first = raw.split(/[-_ ]+/)[0];
+    return LANG_ALIASES[first] || first.slice(0, 2);
+  }
+
+  function targetLanguages(item) {
+    const original = langCode(item && item.originalLanguage);
+    if (original === "hi") return { audio: "hi", subtitle: "en" };
+    if (original === "mr") return { audio: "mr", subtitle: "en" };
+    return { audio: "en", subtitle: "en" };
+  }
+
+  function pickTrack(tracks, lang) {
+    if (!Array.isArray(tracks) || !lang) return -1;
+    for (const track of tracks) {
+      if (track && langCode(track.lang) === lang) {
+        return Number.isInteger(track.index) ? track.index : tracks.indexOf(track);
+      }
+    }
+    for (const track of tracks) {
+      const raw = String((track && track.title) || "").toLowerCase();
+      if (lang === "hi" && raw.includes("hindi")) return track.index;
+      if (lang === "mr" && raw.includes("marathi")) return track.index;
+      if (lang === "en" && raw.includes("english")) return track.index;
+    }
+    return -1;
+  }
+
+  function defaultSelection(item, tracks) {
+    const want = targetLanguages(item);
+    const audioTracks = (tracks && tracks.audio) || [];
+    const subTracks = (tracks && tracks.subtitles) || [];
+    let audio = pickTrack(audioTracks, want.audio);
+    if (audio < 0) audio = audioTracks[0] ? audioTracks[0].index : 0;
+    let subtitle = pickTrack(subTracks, want.subtitle);
+    if (subtitle < 0) subtitle = null;
+    return { audio, subtitle };
   }
 
   function normalizeItem(value) {
@@ -255,12 +295,12 @@
       description: text(value.description),
       genres: strings(value.genres),
       tmdbRating: rating(value.tmdbRating),
-      imdbRating: rating(value.imdbRating),
       rtRating: text(value.rtRating),
       certification: text(value.certification),
       director: strings(value.director),
       cast: strings(value.cast),
       trailer: text(value.trailer),
+      originalLanguage: text(value.originalLanguage) ? text(value.originalLanguage).toLowerCase() : null,
       playableDirect: value.playableDirect === true,
       season: Number.isFinite(season) && season > 0 ? season : null,
       episode: Number.isFinite(episode) && episode > 0 ? episode : null,
@@ -392,8 +432,8 @@
     state.connection = ok;
     els.railStatus.dataset.state = ok ? "ok" : "bad";
     els.railStatusText.textContent = message || (ok ? "Connected" : "Server offline");
-    els.connStatus.dataset.state = ok ? "ok" : "bad";
-    els.connText.textContent = ok ? "Connected" : "Offline";
+    if (els.connStatus) els.connStatus.dataset.state = ok ? "ok" : "bad";
+    if (els.connText) els.connText.textContent = ok ? "Connected" : "Offline";
   }
 
   /* ---------- profiles ---------- */
@@ -440,13 +480,13 @@
       if (!response.ok) throw new Error(await failure(response));
       const next = await response.json();
       state.profileState = mergeState(next);
-      UI.toast(adding ? `Added to My List${title ? ` · ${title}` : ""}` : "Removed from My List", {
+      UI.toast(adding ? `Added to Watchlist${title ? ` · ${title}` : ""}` : "Removed from Watchlist", {
         tone: adding ? "ok" : "info",
       });
       syncListButtons();
       if (state.view === "list") renderView();
     } catch (error) {
-      UI.toast(error && error.message ? error.message : "Could not update My List", { tone: "bad" });
+      UI.toast(error && error.message ? error.message : "Could not update Watchlist", { tone: "bad" });
     }
   }
 
@@ -508,7 +548,7 @@
     const none = state.profiles.length === 0;
     els.gateTitle.textContent = none ? "Create your profile" : "Who's watching?";
     els.gateSub.textContent = none
-      ? "Pick a name and a fun avatar. Progress and My List stay separate for every profile."
+      ? "Pick a name and a fun avatar. Progress and Watch List stay separate for every profile."
       : "Pick a profile to keep your list and progress separate.";
 
     els.profileList.replaceChildren();
@@ -860,9 +900,23 @@
     els.grid.replaceChildren(frag);
   }
 
+  function recentItems() {
+    const list = [...state.movies, ...state.shows];
+    list.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+    return list;
+  }
+
+  function allItemsSorted() {
+    return [...state.movies, ...state.shows].sort((a, b) =>
+      cardTitle(a).localeCompare(cardTitle(b), undefined, { sensitivity: "base" })
+    );
+  }
+
   function viewItems() {
     if (state.view === "movies") return state.movies;
     if (state.view === "shows") return state.shows;
+    if (state.view === "recent") return recentItems();
+    if (state.view === "all") return allItemsSorted();
     if (state.view === "list") {
       const ids = state.profileState.list || [];
       const out = [];
@@ -873,52 +927,263 @@
       return out;
     }
     if (state.view === "continue") {
-      const seenShows = new Set();
-      const out = [];
-      for (const entry of progressEntries()) {
-        out.push(entry.item);
-        if (entry.item.showId) seenShows.add(entry.item.showId);
-      }
-      return out;
+      return progressEntries().map((entry) => entry.item);
     }
     return [];
   }
 
   const VIEW_TITLES = {
+    home: "Home",
+    continue: "Continue Watching",
+    recent: "Recently Added",
+    all: "All",
     movies: "Movies",
     shows: "Shows",
-    list: "My List",
-    continue: "Continue Watching",
+    list: "Watch List",
   };
+
+  let bannerItems = [];
+  let bannerIndex = 0;
+  let bannerTimer = null;
+  let bannerPaused = false;
+
+  function stopBannerTimer() {
+    if (bannerTimer) {
+      window.clearInterval(bannerTimer);
+      bannerTimer = null;
+    }
+  }
+
+  function startBannerTimer() {
+    stopBannerTimer();
+    if (bannerItems.length < 2 || bannerPaused || state.view !== "home" || state.query.trim()) return;
+    bannerTimer = window.setInterval(() => goBanner(bannerIndex + 1), 7000);
+  }
+
+  function goBanner(index) {
+    if (!bannerItems.length) return;
+    bannerIndex = ((index % bannerItems.length) + bannerItems.length) % bannerItems.length;
+    els.bannerTrack.style.transform = `translateX(-${bannerIndex * 100}%)`;
+    [...els.bannerTrack.children].forEach((slide, i) => {
+      slide.setAttribute("aria-hidden", String(i !== bannerIndex));
+      for (const node of slide.querySelectorAll("button, a")) {
+        node.tabIndex = i === bannerIndex ? 0 : -1;
+      }
+    });
+    [...els.bannerDots.children].forEach((dot, i) => {
+      dot.setAttribute("aria-selected", String(i === bannerIndex));
+      dot.classList.toggle("is-active", i === bannerIndex);
+    });
+  }
+
+  function buildBanner(items) {
+    stopBannerTimer();
+    bannerItems = items.slice(0, 6);
+    bannerIndex = 0;
+    els.bannerTrack.replaceChildren();
+    els.bannerDots.replaceChildren();
+    if (!bannerItems.length) {
+      els.banner.hidden = true;
+      return;
+    }
+    els.banner.hidden = false;
+    bannerItems.forEach((item, index) => {
+      const slide = document.createElement("article");
+      slide.className = "banner-slide";
+      slide.setAttribute("role", "group");
+      slide.setAttribute("aria-label", `${cardTitle(item)} featured`);
+
+      const img = document.createElement("img");
+      img.className = "banner-art";
+      img.decoding = "async";
+      img.alt = "";
+      if (index === 0) img.fetchPriority = "high";
+      else img.loading = "lazy";
+      const backdrop = mediaUrl(item.backdrop);
+      const fallback = item.container
+        ? `/api/thumb/${encodeURIComponent(item.id)}.jpg` : backdropFallback(item);
+      art(img, backdrop || fallback, backdropFallback(item));
+      const scrim = document.createElement("div");
+      scrim.className = "banner-scrim";
+
+      const body = document.createElement("div");
+      body.className = "banner-body";
+      const kicker = document.createElement("p");
+      kicker.className = "hero-kicker";
+      kicker.textContent = `Featured ${item.seasons ? "Series" : "Movie"}`;
+      const title = document.createElement("h2");
+      title.className = "banner-title";
+      title.textContent = cardTitle(item);
+      const meta = document.createElement("p");
+      meta.className = "banner-meta";
+      meta.textContent = metaLine(item);
+      const chips = document.createElement("div");
+      chips.className = "chips";
+      chips.hidden = true;
+      if (item.genres.length) {
+        chips.hidden = false;
+        for (const genre of item.genres.slice(0, 4)) {
+          const chip = document.createElement("span");
+          chip.className = "chip";
+          chip.textContent = genre;
+          chips.appendChild(chip);
+        }
+      }
+      const overview = document.createElement("p");
+      overview.className = "banner-overview";
+      overview.textContent = item.description || "";
+      overview.hidden = !item.description;
+      const ratings = document.createElement("div");
+      ratings.className = "ratings";
+      ratings.hidden = true;
+      const entries = ratingEntries(item);
+      if (entries.length) {
+        ratings.hidden = false;
+        for (const [label, value] of entries) {
+          const entry = document.createElement("span");
+          entry.className = "rating";
+          const l = document.createElement("span");
+          l.className = "rating-label";
+          l.textContent = label;
+          const v = document.createElement("span");
+          v.className = "rating-value";
+          v.textContent = value;
+          entry.append(l, v);
+          ratings.appendChild(entry);
+        }
+      }
+      const actions = document.createElement("div");
+      actions.className = "banner-actions";
+      const play = document.createElement("button");
+      play.type = "button";
+      play.className = "primary hero-play";
+      const playIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      playIcon.setAttribute("viewBox", "0 0 24 24");
+      playIcon.setAttribute("aria-hidden", "true");
+      const playPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      playPath.setAttribute("d", "M8 5.5 18 12 8 18.5z");
+      playIcon.appendChild(playPath);
+      const playText = document.createElement("span");
+      playText.textContent = playLabelFor(item);
+      play.append(playIcon, playText);
+      play.addEventListener("click", () => {
+        if (item.seasons) playShow(item);
+        else playItem(item, {});
+      });
+      const listBtn = document.createElement("button");
+      listBtn.type = "button";
+      listBtn.className = "ghost hero-list";
+      const syncList = () => {
+        const has = inList(item.id);
+        listBtn.textContent = has ? "In Watchlist" : "Add to Watchlist";
+        listBtn.setAttribute("aria-pressed", String(has));
+      };
+      syncList();
+      listBtn.addEventListener("click", async () => {
+        await toggleList(item.id, item.title);
+        syncList();
+      });
+      const detailBtn = document.createElement("button");
+      detailBtn.type = "button";
+      detailBtn.className = "ghost hero-detail";
+      detailBtn.textContent = "Details";
+      detailBtn.addEventListener("click", () => openDetail(item));
+      actions.append(play, listBtn, detailBtn);
+      if (item.trailer) {
+        const trailer = document.createElement("a");
+        trailer.className = "ghost hero-trailer";
+        trailer.href = `https://www.youtube.com/watch?v=${encodeURIComponent(item.trailer)}`;
+        trailer.target = "_blank";
+        trailer.rel = "noopener";
+        trailer.textContent = "Trailer";
+        actions.appendChild(trailer);
+      }
+      body.append(kicker, title, meta, chips, overview, ratings, actions);
+      slide.append(img, scrim, body);
+      els.bannerTrack.appendChild(slide);
+
+      const dot = document.createElement("button");
+      dot.type = "button";
+      dot.className = "banner-dot";
+      dot.setAttribute("role", "tab");
+      dot.setAttribute("aria-label", `Show ${cardTitle(item)}`);
+      dot.addEventListener("click", () => {
+        goBanner(index);
+        startBannerTimer();
+      });
+      els.bannerDots.appendChild(dot);
+    });
+    goBanner(0);
+    startBannerTimer();
+  }
+
+  function railRow(title, items) {
+    if (!items.length) return null;
+    const section = document.createElement("section");
+    section.className = "rail-section";
+    section.setAttribute("aria-label", title);
+    const head = document.createElement("div");
+    head.className = "rail-head";
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    const count = document.createElement("span");
+    count.textContent = String(items.length);
+    head.append(heading, count);
+    const track = document.createElement("div");
+    track.className = "rail-track";
+    track.append(...items.map(card));
+    section.append(head, track);
+    return section;
+  }
+
+  function renderHome() {
+    const recent = recentItems();
+    if (!recent.length) {
+      els.banner.hidden = true;
+      els.homeRows.hidden = true;
+      els.grid.hidden = false;
+      renderGrid([], "Nothing here yet",
+        "Finished downloads appear here. Add a link on Downloads.", true);
+      return;
+    }
+    els.grid.hidden = true;
+    els.grid.replaceChildren();
+    els.empty.hidden = true;
+    els.noMatch.hidden = true;
+    els.banner.hidden = false;
+    els.homeRows.hidden = false;
+    buildBanner(recent);
+    const rows = [];
+    const contRow = railRow("Continue Watching", progressEntries().map((entry) => entry.item));
+    if (contRow) rows.push(contRow);
+    const recentRow = railRow("Recently Added", recent);
+    if (recentRow) rows.push(recentRow);
+    els.homeRows.replaceChildren(...rows);
+  }
 
   function renderView() {
     if (!state.activeProfile) return;
+    stopBannerTimer();
     els.loading.hidden = true;
     els.viewRoot.hidden = false;
     const query = state.query.trim().toLowerCase();
-    const viewItemsList = viewItems();
-
-    els.viewTitle.textContent = query ? "Search" : (VIEW_TITLES[state.view] || "Movies");
+    els.viewTitle.textContent = query ? "Search" : (VIEW_TITLES[state.view] || "Home");
     for (const button of document.querySelectorAll(".rail-nav [data-view]")) {
-      button.setAttribute("aria-current", button.dataset.view === state.view && !query ? "page" : "false");
       if (button.dataset.view === state.view && !query) button.setAttribute("aria-current", "page");
       else button.removeAttribute("aria-current");
     }
     els.railCount.textContent = `${state.movies.length} movies · ${state.shows.length} shows`;
+    els.grid.hidden = false;
+    els.banner.hidden = true;
+    els.homeRows.hidden = true;
 
     if (query) {
-      els.hero.hidden = true;
-      const results = [];
-      for (const movie of state.movies) {
-        if (movie.title.toLowerCase().includes(query)) results.push(movie);
-      }
-      for (const show of state.shows) {
-        if (show.title.toLowerCase().includes(query)) results.push(show);
-      }
+      const results = [...state.movies, ...state.shows]
+        .filter((item) => item.title.toLowerCase().includes(query))
+        .sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
       if (!results.length) {
-        renderGrid([], "", "", false);
-        els.empty.hidden = true;
         els.grid.replaceChildren();
+        els.empty.hidden = true;
         els.noMatch.hidden = false;
         els.noMatch.textContent = `No movies or shows match “${state.query.trim()}”.`;
         return;
@@ -926,40 +1191,19 @@
       renderGrid(results, "", "", false);
       return;
     }
-
-    if (state.view === "list") {
-      els.hero.hidden = true;
-      renderGrid(viewItemsList, "Your list is empty",
-        "Open a movie or show and choose My List to keep it here.", false);
+    if (state.view === "home") {
+      renderHome();
       return;
     }
-    if (state.view === "continue") {
-      els.hero.hidden = true;
-      renderGrid(viewItemsList, "Nothing in progress",
-        "Start watching something in the player and you can pick it up here.", false);
-      return;
-    }
-    if (state.view === "movies") {
-      if (!state.movies.length) {
-        els.hero.hidden = true;
-        renderGrid([], "No movies yet",
-          "Finished movies appear here. Add a magnet or direct link on Downloads.", true);
-        return;
-      }
-      renderHero(state.movies[0]);
-      renderGrid(state.movies, "", "", false);
-      return;
-    }
-    if (state.view === "shows") {
-      if (!state.shows.length) {
-        els.hero.hidden = true;
-        renderGrid([], "No shows yet",
-          "Put episodes in a show folder (S01E01 style) and they appear here automatically.", true);
-        return;
-      }
-      renderHero(state.shows[0]);
-      renderGrid(state.shows, "", "", false);
-    }
+    const copy = {
+      continue: ["Nothing in progress", "Start watching something in the player and you can pick it up here.", false],
+      recent: ["Nothing here yet", "Finished movies and shows appear here after a download completes.", true],
+      all: ["Nothing here yet", "Finished movies and shows appear here after a download completes.", true],
+      movies: ["No movies yet", "Finished movies appear here. Add a magnet or direct link on Downloads.", true],
+      shows: ["No shows yet", "Put episodes in a show folder (S01E01 style) and they appear here automatically.", true],
+      list: ["Your watch list is empty", "Open a movie or show and choose Add to Watchlist to keep it here.", false],
+    }[state.view] || ["Nothing here yet", "", true];
+    renderGrid(viewItems(), copy[0], copy[1], copy[2]);
   }
 
   function renderRatings(node, item) {
@@ -1024,38 +1268,6 @@
     return unwatched || episodes[0];
   }
 
-  function renderHero(item) {
-    els.hero.hidden = false;
-    const artUrl = mediaUrl(item.backdrop);
-    const fallback = item.container
-      ? `/api/thumb/${encodeURIComponent(item.id)}.jpg` : backdropFallback(item);
-    art(els.heroArt, artUrl || fallback, backdropFallback(item));
-    els.heroKind.textContent = item.seasons ? "Series" : "Movie";
-    els.heroTitle.textContent = cardTitle(item);
-    els.heroFacts.textContent = metaLine(item);
-    renderGenres(els.heroGenres, item);
-    els.heroOverview.textContent = item.description || "";
-    els.heroOverview.hidden = !item.description;
-    renderRatings(els.heroRatings, item);
-    renderTrailer(els.heroTrailer, item.trailer);
-    els.heroPlayLabel.textContent = playLabelFor(item);
-    els.heroPlay.onclick = () => {
-      if (item.seasons) playShow(item);
-      else playItem(item, { audio: 0, subtitle: null });
-    };
-    els.heroDetail.onclick = () => openDetail(item);
-    const syncHeroList = () => {
-      const has = inList(item.id);
-      els.heroList.textContent = has ? "In My List" : "My List";
-      els.heroList.setAttribute("aria-pressed", String(has));
-    };
-    syncHeroList();
-    els.heroList.onclick = async () => {
-      await toggleList(item.id, item.title);
-      syncHeroList();
-    };
-  }
-
   function playShow(show) {
     const ep = nextEpisodeForShow(show);
     if (!ep) {
@@ -1114,11 +1326,17 @@
       : String(selected);
   }
 
-  function renderDetailTracks(tracks) {
+  function renderDetailTracks(tracks, selection) {
     const audio = Array.isArray(tracks.audio) ? tracks.audio : [];
     const subtitles = Array.isArray(tracks.subtitles) ? tracks.subtitles : [];
-    fillTrackSelect(els.detailAudio, audio, "audio", audio[0] ? audio[0].index : 0);
-    fillTrackSelect(els.detailSubs, subtitles, "subtitles", null);
+    const fallback = defaultSelection({}, tracks);
+    const wanted = selection || fallback;
+    const audioIndex = audio.some((t) => t.index === wanted.audio)
+      ? wanted.audio : (audio[0] ? audio[0].index : 0);
+    const subIndex = wanted.subtitle !== null && subtitles.some((t) => t.index === wanted.subtitle)
+      ? wanted.subtitle : null;
+    fillTrackSelect(els.detailAudio, audio, "audio", audioIndex);
+    fillTrackSelect(els.detailSubs, subtitles, "subtitles", subIndex);
     els.detailAudio.parentElement.hidden = audio.length <= 1;
     els.detailSubs.parentElement.hidden = subtitles.length === 0;
     els.detailTracks.hidden = els.detailAudio.parentElement.hidden && els.detailSubs.parentElement.hidden;
@@ -1154,20 +1372,10 @@
 
   function syncListButtons() {
     const item = state.detailItem;
-    if (item) {
-      const has = inList(item.id);
-      els.detailList.textContent = has ? "In My List" : "My List";
-      els.detailList.setAttribute("aria-pressed", String(has));
-    }
-    if (!els.hero.hidden) {
-      const current = state.view === "shows" ? state.shows[0] : state.movies[0];
-      const searchQuery = state.query.trim();
-      if (current && !searchQuery) {
-        const has = inList(current.id);
-        els.heroList.textContent = has ? "In My List" : "My List";
-        els.heroList.setAttribute("aria-pressed", String(has));
-      }
-    }
+    if (!item) return;
+    const has = inList(item.id);
+    els.detailList.textContent = has ? "In Watchlist" : "Add to Watchlist";
+    els.detailList.setAttribute("aria-pressed", String(has));
   }
 
   function renderEpisodeList(show) {
@@ -1230,7 +1438,7 @@
     if (!item) return;
     els.detailPlayLabel.textContent = playLabelFor(item);
     const has = inList(item.id);
-    els.detailList.textContent = has ? "In My List" : "My List";
+    els.detailList.textContent = has ? "In Watchlist" : "Add to Watchlist";
     els.detailList.setAttribute("aria-pressed", String(has));
     if (item.seasons) {
       els.detailWatched.hidden = true;
@@ -1272,7 +1480,8 @@
       els.detailTracks.hidden = true;
       syncDetailButtons(item);
     } else {
-      renderDetailTracks(cached ? cached.tracks : fallbackTracks(base));
+      const tracks = cached ? cached.tracks : fallbackTracks(base);
+      renderDetailTracks(tracks, defaultSelection(base, tracks));
       syncDetailButtons(base);
     }
 
@@ -1324,7 +1533,7 @@
       state.detail = detail;
       renderDetailInfo(detail.item);
       renderDetailFacts(detail.item);
-      renderDetailTracks(detail.tracks);
+      renderDetailTracks(detail.tracks, defaultSelection(detail.item, detail.tracks));
       syncDetailButtons(detail.item);
     } catch (error) {
       if (state.detailItem !== item || els.detailLayer.hidden) return;
@@ -1585,7 +1794,7 @@
     video.src = source;
     video.load();
     video.playbackRate = Number(els.speed.value) || 1;
-    mountSubtitles(Number.isInteger(prefs.subtitle) ? prefs.subtitle : null);
+    mountSubtitles(Number.isInteger(player.subIndex) ? player.subIndex : null);
     video.play().catch(() => {
       setBuffering(false);
       renderPlayState();
@@ -1776,8 +1985,10 @@
     player.session = null;
     player.error = false;
     player.closing = false;
-    player.audioIndex = Number.isInteger(options.audio) ? options.audio : 0;
-    player.subIndex = Number.isInteger(options.subtitle) ? options.subtitle : null;
+    const hasAudioPref = Number.isInteger(options.audio);
+    const hasSubPref = Object.prototype.hasOwnProperty.call(options, "subtitle");
+    player.audioIndex = hasAudioPref ? options.audio : 0;
+    player.subIndex = hasSubPref && Number.isInteger(options.subtitle) ? options.subtitle : null;
     player.tracks = fallbackTracks(item);
     player.offset = 0;
     player.startAt = Math.max(0, Number(resumeAt) || 0);
@@ -1821,18 +2032,25 @@
       if (!els.player.hidden && !els.video.paused && !state.player.error) saveCurrentProgress(false);
     }, 5000);
 
+    const applyDefaults = () => {
+      if (hasAudioPref && hasSubPref) return;
+      const chosen = defaultSelection(player.detail ? player.detail.item : item, player.tracks);
+      if (!hasAudioPref) player.audioIndex = chosen.audio;
+      if (!hasSubPref) player.subIndex = chosen.subtitle;
+      fillMenus();
+    };
     const cached = detailCache.get(item.id);
     if (cached) {
       player.detail = cached;
       player.tracks = cached.tracks;
-      fillMenus();
+      applyDefaults();
     } else {
       try {
         const detail = await fetchDetail(item);
         if (token !== player.token) return;
         player.detail = detail;
         player.tracks = detail.tracks;
-        fillMenus();
+        applyDefaults();
       } catch {
         if (token !== player.token) return;
       }
@@ -2124,6 +2342,31 @@
       loadLibrary();
     });
 
+    els.bannerPrev.addEventListener("click", () => {
+      goBanner(bannerIndex - 1);
+      startBannerTimer();
+    });
+    els.bannerNext.addEventListener("click", () => {
+      goBanner(bannerIndex + 1);
+      startBannerTimer();
+    });
+    els.banner.addEventListener("mouseenter", () => {
+      bannerPaused = true;
+      stopBannerTimer();
+    });
+    els.banner.addEventListener("mouseleave", () => {
+      bannerPaused = false;
+      startBannerTimer();
+    });
+    els.banner.addEventListener("focusin", () => {
+      bannerPaused = true;
+      stopBannerTimer();
+    });
+    els.banner.addEventListener("focusout", () => {
+      bannerPaused = false;
+      startBannerTimer();
+    });
+
     els.detailBack.addEventListener("click", requestCloseDetail);
     els.detailLayer.addEventListener("click", (event) => {
       if (event.target === els.detailLayer) requestCloseDetail();
@@ -2284,7 +2527,8 @@
 
   function viewFromHash() {
     const name = (window.location.hash || "").replace(/^#/, "");
-    if (["movies", "shows", "list", "continue"].includes(name)) state.view = name;
+    const views = ["home", "continue", "recent", "all", "movies", "shows", "list"];
+    state.view = views.includes(name) ? name : "home";
   }
 
   viewFromHash();

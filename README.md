@@ -40,9 +40,9 @@ costs nothing between visits.
 | **Retry failed transfers** | One button re-adds the original link on either engine |
 | **Free-space guard** | Remaining disk shown quietly, amber when it runs low |
 | **Installable** | Web manifest and icons, so it adds to a phone home screen |
-| **Library** | Movies and Shows grids, auto-grouped show folders with seasons and episodes, TMDB/IMDb/RT metadata |
+| **Library** | Home banner, Continue Watching, Recently Added, All, Movies and Shows grids, auto-grouped show folders with seasons and episodes, TMDB + Rotten Tomatoes metadata |
 | **TV first** | Left sidebar, card grid, top search using the TV keyboard/voice, D-pad focus navigation |
-| **Profiles & tracking** | Netflix-style profile picker with fun generated avatars, Continue Watching, My List and watched state |
+| **Profiles & tracking** | Netflix-style profile picker with fun generated avatars, Continue Watching, Watch List and watched state |
 | **VLC or inbuilt** | Play hands the raw stream to VLC (desktop `vlc://`, Android/TV intent, `.m3u` fallback) or the inbuilt player |
 | **Settings** | Server URL, default player, auto-update from GitHub, download limits, notifications |
 | **HTTPS** | Optional Caddy setup with automatic Let's Encrypt certificates; clients trust it with no certificate install |
@@ -112,11 +112,14 @@ Tested on Raspberry Pi OS 12 (aarch64) and Arch (x86-64).
 
 `/theater` is the main surface over the same files:
 
-- **Movies** and **Shows** are the only two library categories. Shows live in
-  their own folders; episodes (`S01E02`, `1x02`, `Season 1` subfolders) are
-  detected automatically and grouped into seasons.
+- **Home** has a sliding featured banner, Continue Watching and Recently Added.
+  **Recently Added** and **All** mix movies and shows; **Movies** and **Shows**
+  show only those. Shows live in their own folders; episodes (`S01E02`, `1x02`,
+  `Season 1` subfolders) are detected automatically and grouped into seasons.
+  Trailers, samples and extras folders are ignored so they never appear as
+  duplicate titles.
 - On first open, create a profile with a name and one of eight generated
-  avatars. Every profile has its own **Continue Watching** progress, **My List**
+  avatars. Every profile has its own **Continue Watching** progress, **Watch List**
   and watched state. Switch profiles from the bottom of the sidebar.
 - The top search box is a native input, so Android TV / Google TV keyboards
   handle typing and voice search; no custom on-screen keyboard is drawn.
@@ -132,6 +135,12 @@ Tested on Raspberry Pi OS 12 (aarch64) and Arch (x86-64).
   bitrate and resolution are untouched. The inbuilt player saves your position
   every five seconds and on pause/close so Continue Watching resumes exactly
   where you stopped.
+- **Default tracks:** English audio + English subtitles for English and all
+  other-language titles, Hindi audio + English subtitles for Hindi titles, and
+  Marathi audio + English subtitles for Marathi movies (falls back to the first
+  audio track if the preferred language is missing).
+- Ratings show **Rotten Tomatoes** (scraped from RT search, or OMDb when a key is
+  configured) with TMDB as fallback; IMDb is no longer shown.
 - Seeking an HLS item restarts the copy at the target second and offsets the
   timeline, which is why it is instant instead of waiting for a full remux.
 - HEVC/H.265 needs a decoder the browser may not have (Chromium on Linux does

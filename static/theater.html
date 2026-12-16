@@ -24,7 +24,7 @@
 
 <div class="shell" id="app-shell">
   <aside class="rail" aria-label="Shelf">
-    <a class="rail-brand" href="/theater" aria-label="Shelf home">
+    <a class="rail-brand" href="/" aria-label="Shelf home">
       <svg class="mark" viewBox="0 0 20 20" aria-hidden="true">
         <path d="M3 4.5h14M3 10h14M3 15.5h9" />
       </svg>
@@ -32,45 +32,34 @@
     </a>
 
     <nav class="rail-nav" aria-label="Library">
-      <button class="rail-link" type="button" data-view="movies" aria-current="page">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="3" y="5" width="18" height="14" rx="2.5" />
-          <path d="M8 5v14M16 5v14" />
-        </svg>
+      <button class="rail-link" type="button" data-view="home" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V20h-5.5v-5.5h-5V20H4z" /></svg>
+        <span>Home</span>
+      </button>
+      <button class="rail-link" type="button" data-view="continue">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></svg>
+        <span>Continue Watching</span>
+      </button>
+      <button class="rail-link" type="button" data-view="recent">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path d="M12 8v8M8 12h8" /></svg>
+        <span>Recently Added</span>
+      </button>
+      <button class="rail-link" type="button" data-view="all">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>
+        <span>All</span>
+      </button>
+      <button class="rail-link" type="button" data-view="movies">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="M8 5v14M16 5v14" /></svg>
         <span>Movies</span>
       </button>
       <button class="rail-link" type="button" data-view="shows">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="3" y="6" width="18" height="12" rx="2.5" />
-          <path d="M10 9.5 14.5 12 10 14.5zM8 21h8" />
-        </svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2.5" /><path d="M10 9.5 14.5 12 10 14.5zM8 21h8" /></svg>
         <span>Shows</span>
       </button>
       <button class="rail-link" type="button" data-view="list">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M6 4.5h12v15l-6-3.4-6 3.4z" />
-        </svg>
-        <span>My List</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.5h12v15l-6-3.4-6 3.4z" /></svg>
+        <span>Watch List</span>
       </button>
-      <button class="rail-link" type="button" data-view="continue">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="12" cy="12" r="8.5" />
-          <path d="M12 7.5V12l3 2" />
-        </svg>
-        <span>Continue</span>
-      </button>
-      <a class="rail-link" href="/">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14" />
-        </svg>
-        <span>Downloads</span>
-      </a>
-      <a class="rail-link" href="/settings">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M8 14v6" />
-        </svg>
-        <span>Settings</span>
-      </a>
     </nav>
 
     <div class="rail-foot">
@@ -91,7 +80,7 @@
 
   <main class="stage" id="stage">
     <header class="stage-head">
-      <h1 class="stage-title" id="view-title">Movies</h1>
+      <h1 class="stage-title" id="view-title">Home</h1>
       <label class="filter">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <circle cx="10.8" cy="10.8" r="6.3" />
@@ -101,34 +90,9 @@
         <input id="filter" type="search" placeholder="Search movies and shows" autocomplete="off"
                autocapitalize="off" spellcheck="false" enterkeyhint="search" />
       </label>
-      <span class="head-status" id="conn-status" data-state="ok">
-        <span class="dot" aria-hidden="true"></span>
-        <span id="conn-text">Connected</span>
-      </span>
     </header>
 
-    <section class="hero" id="hero" aria-labelledby="hero-title" hidden>
-      <img class="hero-art" id="hero-art" src="/img/bg.webp" alt="" />
-      <div class="hero-scrim" aria-hidden="true"></div>
-      <div class="hero-body">
-        <p class="hero-kicker" id="hero-kind">Movie</p>
-        <h2 class="hero-title" id="hero-title"></h2>
-        <p class="hero-meta" id="hero-facts"></p>
-        <div class="chips" id="hero-genres" hidden></div>
-        <p class="hero-overview" id="hero-overview" hidden></p>
-        <div class="ratings" id="hero-ratings" hidden></div>
-        <div class="hero-actions">
-          <button class="primary hero-play" id="hero-play" type="button">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5 18 12 8 18.5z" /></svg>
-            <span id="hero-play-label">Play</span>
-          </button>
-          <button class="ghost hero-list" id="hero-list" type="button">My List</button>
-          <button class="ghost hero-detail" id="hero-detail" type="button">Details</button>
-          <a class="ghost hero-trailer" id="hero-trailer" href="#" target="_blank"
-             rel="noopener" hidden>Trailer</a>
-        </div>
-      </div>
-    </section>
+
 
     <div class="loading" id="loading" aria-hidden="true">
       <div class="skel-grid">
@@ -139,6 +103,17 @@
     </div>
 
     <div id="view-root" hidden>
+      <section class="banner" id="banner" aria-label="Featured" hidden>
+        <div class="banner-track" id="banner-track"></div>
+        <button class="banner-arrow prev" id="banner-prev" type="button" aria-label="Previous featured title">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6" /></svg>
+        </button>
+        <button class="banner-arrow next" id="banner-next" type="button" aria-label="Next featured title">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6" /></svg>
+        </button>
+        <div class="banner-dots" id="banner-dots" role="tablist" aria-label="Featured titles"></div>
+      </section>
+      <div class="home-rows" id="home-rows" hidden></div>
       <div class="library-grid" id="grid"></div>
       <div class="empty-state" id="empty" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -147,7 +122,7 @@
         </svg>
         <p id="empty-title">Nothing here yet</p>
         <span id="empty-text">Finished downloads appear here. Add a link on Downloads.</span>
-        <a class="ghost" href="/">Go to Downloads</a>
+        <a class="ghost" href="/downloads">Go to Downloads</a>
       </div>
       <p class="no-match" id="no-match" hidden></p>
     </div>
@@ -162,7 +137,7 @@
 
 <div class="profile-gate" id="profile-gate" hidden>
   <div class="gate-inner">
-    <a class="gate-brand" href="/theater" aria-label="Shelf">
+    <a class="gate-brand" href="/" aria-label="Shelf">
       <svg class="mark" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4.5h14M3 10h14M3 15.5h9" /></svg>
       <span class="wordmark">Shelf</span>
     </a>
@@ -189,7 +164,7 @@
     </form>
     <button class="ghost gate-add" id="profile-add" type="button">+ Add profile</button>
     <div class="gate-foot">
-      <a class="ghost" href="/">Downloads</a>
+      <a class="ghost" href="/downloads">Downloads</a>
       <a class="ghost" href="/settings">Settings</a>
     </div>
   </div>
@@ -214,7 +189,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5 18 12 8 18.5z" /></svg>
             <span id="detail-play-label">Play</span>
           </button>
-          <button class="ghost" id="detail-list" type="button">My List</button>
+          <button class="ghost" id="detail-list" type="button">Add to Watchlist</button>
           <button class="ghost" id="detail-watched" type="button" hidden>Mark watched</button>
           <a class="ghost detail-trailer" id="detail-trailer" href="#" target="_blank"
              rel="noopener" hidden>Trailer</a>
@@ -376,6 +351,6 @@
 
 <script src="/vendor/hls.min.js"></script>
 <script src="/shell.js?v=3"></script>
-<script src="/theater.js?v=20"></script>
+<script src="/theater.js?v=25"></script>
 </body>
 </html>

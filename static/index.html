@@ -22,28 +22,41 @@
 
 <div class="shell">
   <aside class="rail" aria-label="Shelf">
-    <a class="rail-brand" href="/theater" aria-label="Shelf home">
+    <a class="rail-brand" href="/" aria-label="Shelf home">
       <svg class="mark" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4.5h14M3 10h14M3 15.5h9" /></svg>
       <span class="wordmark">Shelf</span>
     </a>
     <nav class="rail-nav" aria-label="Shelf">
-      <a class="rail-link" href="/theater#movies">
+      <a class="rail-link" href="/#home">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V20h-5.5v-5.5h-5V20H4z" /></svg>
+        <span>Home</span>
+      </a>
+      <a class="rail-link" href="/#continue">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></svg>
+        <span>Continue Watching</span>
+      </a>
+      <a class="rail-link" href="/#recent">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path d="M12 8v8M8 12h8" /></svg>
+        <span>Recently Added</span>
+      </a>
+      <a class="rail-link" href="/#all">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>
+        <span>All</span>
+      </a>
+      <a class="rail-link" href="/#movies">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="M8 5v14M16 5v14" /></svg>
         <span>Movies</span>
       </a>
-      <a class="rail-link" href="/theater#shows">
+      <a class="rail-link" href="/#shows">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2.5" /><path d="M10 9.5 14.5 12 10 14.5zM8 21h8" /></svg>
         <span>Shows</span>
       </a>
-      <a class="rail-link" href="/theater#list">
+      <a class="rail-link" href="/#list">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.5h12v15l-6-3.4-6 3.4z" /></svg>
-        <span>My List</span>
+        <span>Watch List</span>
       </a>
-      <a class="rail-link" href="/theater#continue">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></svg>
-        <span>Continue</span>
-      </a>
-      <a class="rail-link" href="/" aria-current="page">
+
+      <a class="rail-link" href="/downloads" aria-current="page">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14" /></svg>
         <span>Downloads</span>
       </a>
@@ -57,7 +70,7 @@
         <span class="dot" aria-hidden="true"></span>
         <span id="rail-status-text">Connected</span>
       </div>
-      <a class="rail-profile" href="/theater" id="shell-profile" data-shell-profile aria-label="Open profile picker">
+      <a class="rail-profile" href="/" id="shell-profile" data-shell-profile aria-label="Open profile picker">
         <img id="shell-avatar" src="/icon-192.png" alt="" />
         <span class="who">
           <strong id="shell-name">Profile</strong>

@@ -59,6 +59,12 @@ IDLE_SECONDS = int(os.environ.get("SHELF_IDLE_SECONDS", "900"))
 VIDEO = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".mpg", ".mpeg", ".ts"}
 SUBS = {".srt", ".vtt", ".ass", ".ssa"}
 EP = re.compile(r"[sS](\d{1,2})[ ._-]?[eE](\d{1,3})")
+EXTRAS_DIR = re.compile(
+    r"^(trailers?|extras?|featurettes?|behind[ ._-]?the[ ._-]?scenes|samples?|bonus|"
+    r"deleted[ ._-]?scenes|interviews?|other)$",
+    re.I,
+)
+EXTRAS_FILE = re.compile(r"(?:^|[ ._-])(?:trailers?|samples?)$", re.I)
 YEAR = re.compile(r"(19|20)\d{2}")
 JUNK = re.compile(
     r"\b(2160p|1080p|720p|480p|4k|uhd|web[- ]?dl|webrip|hdtv|bluray|brrip|dvdrip|hdrip|"
@@ -71,7 +77,7 @@ JUNK = re.compile(
 
 # upload sites and urls leak into file names; they are never part of a title
 SITE = re.compile(
-    r"(www\.)?[\w-]+\.(com|net|org|ws|in|mx|to|cc|link|xyz|top|vip|club|live|me|tv)\b",
+    r"(www\.[\w-]+(?:\.[\w-]+)+|[\w-]+\.(com|net|org|ws|in|mx|to|cc|link|xyz|top|vip|club|live|me|tv|group|site|online|pro|app|info|co))\b",
     re.I,
 )
 OVERRIDES_PATH = os.path.expanduser("~/.config/shelf/overrides.json")
@@ -650,9 +656,13 @@ def video_entries(directory: str):
     found = []
     try:
         for dirpath, dirnames, filenames in os.walk(directory):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not EXTRAS_DIR.match(d)
+            )
             for name in sorted(filenames):
                 if name.startswith("."):
+                    continue
+                if EXTRAS_FILE.search(os.path.splitext(name)[0]):
                     continue
                 if os.path.splitext(name)[1].lower() in VIDEO:
                     found.append(os.path.join(dirpath, name))
@@ -1671,12 +1681,28 @@ async def update_apply_route(request: Request):
 
 
 def _clean_base(raw: str, fallback: str) -> str:
-    base = (raw or fallback).strip().rstrip("/")
+    base = (raw or fallback).strip()
     if "/c/" in base:
         base = base.split("/c/")[0]
-    if len(base) > 200 or not re.match(r"^https?://[^/\s]+$", base) or "@" in base:
+    if not base:
         return fallback
-    return base
+    if "://" not in base:
+        base = "http://" + base
+    base = base.rstrip("/")
+    if len(base) > 200 or any(c.isspace() for c in base) or "@" in base:
+        return fallback
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return fallback
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return fallback
+    try:
+        port = parsed.port
+    except ValueError:
+        return fallback
+    if not parsed.hostname or port == 0:
+        return fallback
+    return base.rstrip("/")
 
 
 @app.get("/configure")

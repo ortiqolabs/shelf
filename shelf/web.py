@@ -127,7 +127,7 @@ async def track_and_cache(request, call_next):
         response.headers.setdefault("Cache-Control", "private, max-age=3600")
     elif path.startswith("/api/") or path.startswith("/hls/"):
         response.headers["Cache-Control"] = "no-store"
-    elif path in ("/", "/index.html", "/theater", "/settings"):
+    elif path in ("/", "/index.html", "/theater", "/downloads", "/settings"):
         response.headers["Cache-Control"] = "no-cache"
     else:
         response.headers["Cache-Control"] = "public, max-age=604800"
@@ -444,9 +444,19 @@ async def settings_page() -> FileResponse:
     return FileResponse(config.STATIC_DIR / "settings.html")
 
 
+@app.get("/", include_in_schema=False)
+async def landing_page() -> FileResponse:
+    return FileResponse(config.STATIC_DIR / "theater.html")
+
+
 @app.get("/theater", include_in_schema=False)
 async def theater_page() -> FileResponse:
     return FileResponse(config.STATIC_DIR / "theater.html")
+
+
+@app.get("/downloads", include_in_schema=False)
+async def downloads_page() -> FileResponse:
+    return FileResponse(config.STATIC_DIR / "index.html")
 
 
 @app.post("/api/all/{verb}")

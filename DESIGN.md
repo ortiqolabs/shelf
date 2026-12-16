@@ -39,12 +39,14 @@ Detector: `impeccable detect` on the three source files reports zero findings.
 
 ## v2 UI additions
 
-- Left rail is the single navigation: Movies, Shows, My List, Continue,
-  Downloads, Settings. Downloads and Settings share the same rail shell and
-  sticky stage header so the surface feels like one product.
-- Movies and Shows are card grids, not rails. Recently added is gone. Show
-  folders are auto-grouped into seasons; episode rows carry progress and watched
-  state.
+- Left rail is the single navigation: Home, Continue Watching, Recently Added,
+  All, Movies, Shows, Watch List, Downloads, Settings. Downloads and Settings
+  share the same rail shell and sticky stage header so the surface feels like
+  one product.
+- Home has a sliding featured banner (auto-advancing, arrows + dots) followed by
+  Continue Watching and Recently Added rails. Recently Added and All mix movies
+  and shows; Movies and Shows are grids of just those. Show folders are
+  auto-grouped into seasons; episode rows carry progress and watched state.
 - The top search is a native `type="search"` input (TV keyboards including
   voice input work without a custom overlay). Focus is always visible with a
   3px amber ring plus a lifted poster; arrow keys move spatially for remotes.

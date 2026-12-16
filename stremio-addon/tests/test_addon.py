@@ -143,3 +143,14 @@ def test_request_download_starts_and_reports_progress(monkeypatch):
     assert progress["bucket"] == "active"
     assert progress["percent"] == 40.0
     assert progress["name"] == "Dune.mkv"
+
+
+def test_configure_accepts_bare_ip_and_host_port():
+    client = TestClient(app.app)
+    page = client.get("/configure", params={"server": "100.64.1.2:7020", "name": "Shelf"})
+    assert page.status_code == 200
+    assert "http://100.64.1.2:7020/c/" in page.text
+    page = client.get("/configure", params={"server": "192.168.1.11:5000"})
+    assert "http://192.168.1.11:5000/c/" in page.text
+    page = client.get("/configure", params={"server": "ftp://evil"})
+    assert "ftp://evil" not in page.text
