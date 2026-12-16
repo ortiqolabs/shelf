@@ -112,12 +112,12 @@ Tested on Raspberry Pi OS 12 (aarch64) and Arch (x86-64).
 
 `/theater` is the main surface over the same files:
 
-- **Home** has a sliding featured banner, Continue Watching and Recently Added.
-  **Recently Added** and **All** mix movies and shows; **Movies** and **Shows**
-  show only those. Shows live in their own folders; episodes (`S01E02`, `1x02`,
-  `Season 1` subfolders) are detected automatically and grouped into seasons.
-  Trailers, samples and extras folders are ignored so they never appear as
-  duplicate titles.
+- Sidebar is just **Home, Movies, Shows, Watch List, Downloads, Settings**.
+  **Home** has a sliding featured banner plus Continue Watching, Recently Added
+  and Watch List rails. **Movies** and **Shows** show only those. Shows live in
+  their own folders; episodes (`S01E02`, `1x02`, `Season 1` subfolders) are
+  detected automatically and grouped into seasons. Trailers, samples and extras
+  folders are ignored so they never appear as duplicate titles.
 - On first open, create a profile with a name and one of eight generated
   avatars. Every profile has its own **Continue Watching** progress, **Watch List**
   and watched state. Switch profiles from the bottom of the sidebar.

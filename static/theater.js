@@ -484,7 +484,7 @@
         tone: adding ? "ok" : "info",
       });
       syncListButtons();
-      if (state.view === "list") renderView();
+      if (state.view === "list" || state.view === "home") renderView();
     } catch (error) {
       UI.toast(error && error.message ? error.message : "Could not update Watchlist", { tone: "bad" });
     }
@@ -1158,6 +1158,13 @@
     if (contRow) rows.push(contRow);
     const recentRow = railRow("Recently Added", recent);
     if (recentRow) rows.push(recentRow);
+    const saved = [];
+    for (const id of state.profileState.list || []) {
+      const item = state.showsById.get(id) || state.playables.get(id);
+      if (item) saved.push(item);
+    }
+    const listRow = railRow("Watch List", saved);
+    if (listRow) rows.push(listRow);
     els.homeRows.replaceChildren(...rows);
   }
 
@@ -2527,7 +2534,7 @@
 
   function viewFromHash() {
     const name = (window.location.hash || "").replace(/^#/, "");
-    const views = ["home", "continue", "recent", "all", "movies", "shows", "list"];
+    const views = ["home", "movies", "shows", "list"];
     state.view = views.includes(name) ? name : "home";
   }
 
