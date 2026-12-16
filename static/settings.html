@@ -150,10 +150,11 @@
 
         <section class="panel" aria-labelledby="notify-heading">
           <h2 class="panel-title" id="notify-heading">Notifications</h2>
-          <p class="help">Get a notification when a download starts, reaches milestones and finishes. Requires browser permission on this device.</p>
+          <p class="help">Get a notification when a download starts, reaches milestones and finishes. Click Allow notifications to prompt this browser.</p>
           <div class="update-actions">
-            <button class="ghost" type="button" data-enable-notifications>Enable notifications</button>
+            <button class="ghost" type="button" data-enable-notifications>Allow notifications</button>
           </div>
+          <p class="status" id="notify-status" role="status" aria-live="polite"></p>
         </section>
 
         <div class="actions">
@@ -166,7 +167,7 @@
   </main>
 </div>
 
-<script src="/shell.js?v=3"></script>
+<script src="/shell.js?v=4"></script>
 <script src="/settings.js?v=22"></script>
 </body>
 </html>

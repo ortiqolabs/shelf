@@ -72,8 +72,15 @@
   function enableNotifications() {
     if (!("Notification" in window)) return Promise.resolve("unsupported");
     if (Notification.permission === "granted") return Promise.resolve("granted");
-    if (Notification.permission === "denied") return Promise.resolve("denied");
-    return Notification.requestPermission();
+    try {
+      const result = Notification.requestPermission();
+      if (result && typeof result.then === "function") return result.catch(() => Notification.permission);
+      return new Promise((resolve) => {
+        Notification.requestPermission((permission) => resolve(permission || Notification.permission));
+      });
+    } catch {
+      return Promise.resolve(Notification.permission || "denied");
+    }
   }
 
   /* Watch downloads over SSE and announce starts, milestones and completions. */
@@ -271,22 +278,46 @@
 
   function initNotificationButtons() {
     for (const button of document.querySelectorAll("[data-enable-notifications]")) {
+      const statusNode = document.getElementById("notify-status");
+      const setStatus = (message) => {
+        if (statusNode) statusNode.textContent = message || "";
+      };
       const sync = () => {
         if (!("Notification" in window)) {
-          button.hidden = true;
+          button.textContent = "Notifications not supported";
+          button.disabled = true;
           return;
         }
         if (Notification.permission === "granted") {
-          button.textContent = "Notifications on";
+          button.textContent = "Notifications allowed";
           button.disabled = true;
-        } else if (Notification.permission === "denied") {
-          button.textContent = "Notifications blocked";
-          button.disabled = true;
+        } else {
+          // default or denied: keep it clickable so it can prompt again
+          button.textContent = "Allow notifications";
+          button.disabled = false;
         }
       };
       sync();
       button.addEventListener("click", () => {
-        enableNotifications().then(() => sync());
+        button.disabled = true;
+        enableNotifications().then((permission) => {
+          sync();
+          if (permission === "granted") {
+            setStatus("Notifications allowed on this device.");
+            toast("Notifications allowed", { tone: "ok" });
+          } else if (permission === "unsupported") {
+            setStatus("This browser does not support notifications.");
+          } else {
+            const message = window.isSecureContext === false
+              ? "Allow notifications for this site in browser settings, or open Shelf over HTTPS."
+              : "Allow notifications for this site in your browser settings, then click Allow notifications again.";
+            setStatus(message);
+            toast(message, { ttl: 6000 });
+          }
+        }).catch(() => {
+          sync();
+          setStatus("Could not prompt for notification permission.");
+        });
       });
     }
   }
