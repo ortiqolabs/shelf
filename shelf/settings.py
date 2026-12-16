@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from . import config
 
@@ -30,6 +32,69 @@ def _read_lines() -> list[str]:
         return []
 
 
+APP_DEFAULTS = {
+    "player": "vlc",
+    "serverUrl": "",
+    "autoUpdate": True,
+}
+PLAYERS = ("vlc", "inbuilt")
+
+
+def app_settings() -> dict[str, Any]:
+    """App-level settings, merged over defaults; a broken file reads as defaults."""
+    values = dict(APP_DEFAULTS)
+    try:
+        data = json.loads(config.APP_SETTINGS.read_text())
+    except (OSError, ValueError):
+        data = {}
+    if isinstance(data, dict):
+        if data.get("player") in PLAYERS:
+            values["player"] = data["player"]
+        if isinstance(data.get("serverUrl"), str):
+            values["serverUrl"] = data["serverUrl"]
+        if isinstance(data.get("autoUpdate"), bool):
+            values["autoUpdate"] = data["autoUpdate"]
+    return values
+
+
+def validate_app(payload: dict[str, Any]) -> dict[str, Any]:
+    """Check app-level fields; return only the supplied ones."""
+    updates: dict[str, Any] = {}
+    if "player" in payload:
+        if payload["player"] not in PLAYERS:
+            raise SettingsError("Player must be VLC or inbuilt")
+        updates["player"] = payload["player"]
+    if "serverUrl" in payload:
+        url = str(payload["serverUrl"] or "").strip().rstrip("/")
+        if url:
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc or any(c.isspace() for c in url):
+                raise SettingsError("Server URL should start with http:// or https://")
+            if parsed.username or parsed.password:
+                raise SettingsError("Server URL cannot include a username or password")
+            url = url[:300]
+        updates["serverUrl"] = url
+    if "autoUpdate" in payload:
+        value = payload["autoUpdate"]
+        if not isinstance(value, bool):
+            raise SettingsError("Auto update must be on or off")
+        updates["autoUpdate"] = value
+    if not updates:
+        raise SettingsError("Nothing to change")
+    return updates
+
+
+def save_app(updates: dict[str, Any]) -> dict[str, Any]:
+    values = app_settings()
+    values.update(updates)
+    config.APP_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config.APP_SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(values, indent=2))
+    os.chmod(tmp, 0o600)
+    tmp.replace(config.APP_SETTINGS)
+    return values
+
+
 def current() -> dict[str, Any]:
     values = {key: config.conf_value(key) for key in FIELDS}
     return {
@@ -37,6 +102,8 @@ def current() -> dict[str, Any]:
         "maxConcurrent": int(values["max-concurrent-downloads"] or DEFAULT_MAX_CONCURRENT),
         "maxDownloadLimit": values["max-overall-download-limit"] or "0",
         "configPath": str(config.ARIA2_CONF),
+        **app_settings(),
+        "version": config.VERSION,
     }
 
 

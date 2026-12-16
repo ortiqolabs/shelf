@@ -18,6 +18,7 @@ import time
 import xml.sax.saxutils as xml
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import HTTPException, Request, Response
@@ -42,6 +43,12 @@ CONTENT_TYPES = {
 }
 
 EPISODE = re.compile(r"[sS]\d{1,2}[ ._-]?[eE]\d{1,3}")
+EPISODE_PATTERNS = (
+    re.compile(r"[sS](\d{1,2})[ ._-]?[eE](\d{1,3})"),
+    re.compile(r"(?<!\d)(\d{1,2})[xX](\d{1,3})(?!\d)"),
+    re.compile(r"\bseason[ ._-]?(\d{1,2})[ ._-]?(?:episode|ep)[ ._-]?(\d{1,3})\b", re.I),
+)
+SEASON_DIR = re.compile(r"^(season[ ._-]?\d{1,2}|s\d{1,2}|specials?)$", re.I)
 YEAR = re.compile(r"(19|20)\d{2}")
 # the same junk the Stremio addon drops; both read the same file names
 JUNK = re.compile(
@@ -67,15 +74,24 @@ OMDB_URL = "https://www.omdbapi.com/"
 CACHE_SCHEMA = 2
 
 HLS_ROOT = Path(os.environ.get("SHELF_HLS_DIR", "/tmp/shelf-hls"))
-SESSION_TTL = 60.0
-MAX_SESSIONS = 3
+THUMB_ROOT = Path(os.environ.get("SHELF_THUMB_DIR", Path.home() / ".cache" / "shelf-theater" / "thumbs"))
+ART_ROOT = Path(os.environ.get("SHELF_ART_DIR", Path.home() / ".cache" / "shelf-theater" / "art"))
+ART_HOSTS = {"image.tmdb.org", "images.metahub.space"}
+SESSION_TTL = 120.0
+MAX_SESSIONS = int(os.environ.get("SHELF_MAX_SESSIONS", "3"))
+LIBRARY_TTL = 15.0
 
 _probe_cache: dict[tuple[str, float], dict[str, Any]] = {}
+_probe_disk: dict[str, dict[str, Any]] | None = None
+_probe_disk_saved = 0.0
 _matches: dict[str, dict[str, Any]] | None = None
 _offline = {"until": 0.0}
 _active = {"streams": 0}
 _sessions: dict[str, dict[str, Any]] = {}
 _reaper: asyncio.Task | None = None
+_library_cache: dict[str, Any] = {"key": None, "at": 0.0, "data": None}
+_library_lock: asyncio.Lock | None = None
+_thumb_gate = asyncio.Semaphore(2)
 
 
 # ---------------------------------------------------------------- library
@@ -129,6 +145,44 @@ def parse_filename(name: str) -> tuple[str, int | None]:
     return title or "Untitled", year
 
 
+def episode_info(name: str) -> tuple[int, int] | None:
+    """(season, episode) from a release-style file name, when it has one."""
+    for pattern in EPISODE_PATTERNS:
+        hit = pattern.search(name)
+        if hit:
+            return int(hit.group(1)), int(hit.group(2))
+    return None
+
+
+def _strip_episode(name: str) -> str:
+    stem = os.path.splitext(os.path.basename(name))[0]
+    for pattern in EPISODE_PATTERNS:
+        stem = pattern.sub(" ", stem)
+    return stem
+
+
+def show_title_for(name: str) -> tuple[str, int | None]:
+    """Show title and year from an episode file name or a folder name."""
+    cleaned = _strip_episode(name)
+    # a bare season marker ("Show S01") is not part of the show title
+    cleaned = re.sub(r"\b[sS]\d{1,2}\b", " ", cleaned)
+    title, year = parse_filename(cleaned or name)
+    return title, year
+
+
+def episode_title_for(name: str, show_title: str, number: int) -> str:
+    """A short episode label: leftover words from the file name, else Episode N."""
+    stem = _strip_episode(name)
+    stem = SITE.sub(" ", stem)
+    stem = re.sub(r"[._]+", " ", stem)
+    stem = JUNK.sub(" ", stem)
+    stem = re.sub(r"[\[\]{}()]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" -_")
+    if not stem or stem.lower() == show_title.lower():
+        return f"Episode {number}"
+    return stem.title()
+
+
 def describe(path: Path) -> dict[str, Any]:
     """Title, year, kind and container for one file."""
     title, year = parse_filename(path.name)
@@ -176,8 +230,44 @@ def ffmpeg_bin() -> str | None:
     return shutil.which("ffmpeg")
 
 
+def _probe_disk_path() -> Path:
+    return MATCHES_PATH.parent / "probes.json"
+
+
+def _load_probe_disk() -> dict[str, dict[str, Any]]:
+    global _probe_disk
+    if _probe_disk is None:
+        try:
+            data = json.loads(_probe_disk_path().read_text())
+            _probe_disk = data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            _probe_disk = {}
+    return _probe_disk
+
+
+def _save_probe_disk() -> None:
+    global _probe_disk_saved
+    now = time.time()
+    if now - _probe_disk_saved < 2.0:
+        return
+    _probe_disk_saved = now
+    data = _load_probe_disk()
+    if len(data) > 4000:
+        for key in list(data.keys())[: len(data) - 4000]:
+            data.pop(key, None)
+    try:
+        target = _probe_disk_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, separators=(",", ":")))
+        os.chmod(tmp, 0o600)
+        tmp.replace(target)
+    except OSError:
+        pass
+
+
 async def probe(path: Path, mtime: float | None = None) -> dict[str, Any]:
-    """ffprobe streams and format, cached by path and mtime."""
+    """ffprobe streams and format, cached in memory and on disk by path and mtime."""
     try:
         mtime = path.stat().st_mtime if mtime is None else mtime
     except OSError:
@@ -185,6 +275,11 @@ async def probe(path: Path, mtime: float | None = None) -> dict[str, Any]:
     key = (str(path), mtime)
     if key in _probe_cache:
         return _probe_cache[key]
+    disk_key = f"{path}|{mtime:.6f}|{path.stat().st_size if path.exists() else 0}"
+    disk = _load_probe_disk()
+    if disk_key in disk:
+        _probe_cache[key] = disk[disk_key]
+        return disk[disk_key]
     binary = ffprobe_bin()
     if not binary:
         return {}
@@ -212,6 +307,8 @@ async def probe(path: Path, mtime: float | None = None) -> dict[str, Any]:
     if len(_probe_cache) > 4096:
         _probe_cache.clear()
     _probe_cache[key] = data
+    disk[disk_key] = data
+    _save_probe_disk()
     return data
 
 
@@ -499,24 +596,15 @@ async def art_for(rel: str, title: str, year: int | None, kind: str) -> dict[str
 # ------------------------------------------------------------------ items
 
 
-async def _library_item(path: Path, root: Path, st: os.stat_result, data: dict[str, Any]) -> dict[str, Any]:
-    info = describe(path)
-    rel = path.relative_to(root).as_posix()
-    video = next(iter(_video(data)), {})
-    codec = (video.get("codec_name") or "").lower()
-    art = await art_for(rel, info["title"], info["year"], info["kind"])
+def _show_folder_for(rel_parent: Path) -> Path:
+    """A Season 01 subfolder belongs to the show folder above it."""
+    if SEASON_DIR.match(rel_parent.name) and rel_parent.parent != Path("."):
+        return rel_parent.parent
+    return rel_parent
+
+
+def _art_fields(art: dict[str, Any]) -> dict[str, Any]:
     return {
-        "id": item_id(rel),
-        "title": info["title"],
-        "year": info["year"],
-        "kind": info["kind"],
-        "size": int(st.st_size),
-        "mtime": float(st.st_mtime),
-        "duration": _duration(data),
-        "container": info["container"],
-        "videoCodec": codec,
-        "audioTracks": len(_tracks(data, "audio")),
-        "subtitleTracks": len(_tracks(data, "subtitle")),
         "poster": art.get("poster"),
         "backdrop": art.get("backdrop"),
         "description": art.get("description"),
@@ -531,12 +619,103 @@ async def _library_item(path: Path, root: Path, st: os.stat_result, data: dict[s
         "director": art.get("director") or [],
         "cast": art.get("cast") or [],
         "trailer": art.get("trailer"),
-        "playableDirect": info["container"] in PLAYABLE_CONTAINERS and codec in PLAYABLE_CODECS,
     }
 
 
+def _make_item(
+    path: Path,
+    root: Path,
+    st: os.stat_result,
+    data: dict[str, Any],
+    info: dict[str, Any],
+    art: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    rel = path.relative_to(root).as_posix()
+    video = next(iter(_video(data)), {})
+    codec = (video.get("codec_name") or "").lower()
+    item = {
+        "id": item_id(rel),
+        "title": info["title"],
+        "year": info["year"],
+        "kind": info["kind"],
+        "size": int(st.st_size),
+        "mtime": float(st.st_mtime),
+        "duration": _duration(data),
+        "container": info["container"],
+        "videoCodec": codec,
+        "audioTracks": len(_tracks(data, "audio")),
+        "subtitleTracks": len(_tracks(data, "subtitle")),
+        **_art_fields(art),
+        "playableDirect": info["container"] in PLAYABLE_CONTAINERS and codec in PLAYABLE_CODECS,
+    }
+    if extra:
+        item.update(extra)
+    return item
+
+
+async def _library_item(
+    path: Path, root: Path, st: os.stat_result, data: dict[str, Any]
+) -> dict[str, Any]:
+    rel_path = path.relative_to(root)
+    ep = episode_info(path.name)
+    folder_is_show = False
+    if not ep and rel_path.parent != Path("."):
+        try:
+            for sibling in path.parent.iterdir():
+                if (
+                    sibling.is_file()
+                    and sibling.suffix.lower().lstrip(".") in VIDEO_EXT
+                    and episode_info(sibling.name)
+                ):
+                    folder_is_show = True
+                    break
+        except OSError:
+            folder_is_show = False
+
+    info = describe(path)
+    info["container"] = path.suffix.lower().lstrip(".")
+    if ep or folder_is_show:
+        if rel_path.parent != Path("."):
+            folder = _show_folder_for(rel_path.parent)
+            title, year = show_title_for(folder.name)
+            art_key = folder.as_posix()
+        else:
+            title, year = show_title_for(path.name)
+            art_key = f"__show__:{title}:{year}"
+        season, number = ep if ep else (1, 1)
+        label = episode_title_for(path.name, title, number)
+        info.update(title=label, year=year, kind="series")
+        art = await art_for(art_key, title, year, "series")
+        extra = {
+            "season": season,
+            "episode": number,
+            "episodeTitle": label,
+            "showTitle": title,
+            "showId": item_id(art_key),
+        }
+        return _make_item(path, root, st, data, info, art, extra)
+
+    rel = path.relative_to(root).as_posix()
+    art = await art_for(rel, info["title"], info["year"], info["kind"])
+    return _make_item(path, root, st, data, info, art)
+
+
+async def _probe_many(rows: list[tuple[Path, os.stat_result]]) -> list[dict[str, Any]]:
+    gate = asyncio.Semaphore(8)
+
+    async def one(path: Path, st: os.stat_result) -> dict[str, Any]:
+        async with gate:
+            return await probe(path, st.st_mtime)
+
+    return list(await asyncio.gather(*(one(path, st) for path, st in rows)))
+
+
 async def library() -> dict[str, Any]:
-    """Every video file, newest first."""
+    """Movies and grouped shows, newest first. Cached until files change."""
+    global _library_lock
+    if _library_lock is None:
+        _library_lock = asyncio.Lock()
     root = download_dir()
     paths = await asyncio.to_thread(_walk, root)
     stats: list[tuple[Path, os.stat_result]] = []
@@ -545,16 +724,163 @@ async def library() -> dict[str, Any]:
             stats.append((path, path.stat()))
         except OSError:
             continue
+    signature = tuple(
+        (path.relative_to(root).as_posix(), st.st_mtime, st.st_size) for path, st in stats
+    )
+    cache_key = (str(root), signature)
+    now = time.monotonic()
+    if (
+        _library_cache["data"] is not None
+        and _library_cache["key"] == cache_key
+        and now - _library_cache["at"] < LIBRARY_TTL
+    ):
+        return _library_cache["data"]
 
-    gate = asyncio.Semaphore(8)
+    async with _library_lock:
+        now = time.monotonic()
+        if (
+            _library_cache["data"] is not None
+            and _library_cache["key"] == cache_key
+            and now - _library_cache["at"] < LIBRARY_TTL
+        ):
+            return _library_cache["data"]
 
-    async def one(path: Path, st: os.stat_result) -> dict[str, Any]:
-        async with gate:
-            return await _library_item(path, root, st, await probe(path, st.st_mtime))
+        probes = await _probe_many(stats)
 
-    items = list(await asyncio.gather(*(one(path, st) for path, st in stats)))
-    items.sort(key=lambda item: item["mtime"], reverse=True)
-    return {"items": items}
+        # every folder that directly holds an episode file is a show folder
+        show_folders: set[str] = set()
+        for (path, _st), _data in zip(stats, probes):
+            rel = path.relative_to(root)
+            if episode_info(path.name) and rel.parent != Path("."):
+                show_folders.add(_show_folder_for(rel.parent).as_posix())
+
+        movies_rows: list[tuple[Path, os.stat_result, dict[str, Any]]] = []
+        show_files: dict[str, list[tuple[Path, os.stat_result, dict[str, Any], int | None, int | None]]] = {}
+        show_meta: dict[str, dict[str, Any]] = {}
+
+        for (path, st), data in zip(stats, probes):
+            rel = path.relative_to(root)
+            ep = episode_info(path.name)
+            owner = None
+            if rel.parent != Path("."):
+                parts = rel.parent.parts
+                for depth in range(len(parts), 0, -1):
+                    candidate = Path(*parts[:depth]).as_posix()
+                    if candidate in show_folders:
+                        owner = candidate
+                        break
+            if ep and rel.parent == Path(".") and owner is None:
+                title, year = show_title_for(path.name)
+                owner = f"__show__:{title}:{year}"
+                show_meta.setdefault(owner, {"title": title, "year": year, "key": owner})
+            if owner is not None:
+                if owner not in show_meta:
+                    title, year = show_title_for(Path(owner).name)
+                    show_meta[owner] = {"title": title, "year": year, "key": owner}
+                show_files.setdefault(owner, []).append(
+                    (path, st, data, ep[0] if ep else None, ep[1] if ep else None)
+                )
+            else:
+                movies_rows.append((path, st, data))
+
+        # sort episodes and give unnamed files a sequential number
+        for owner, rows in show_files.items():
+            rows.sort(key=lambda row: (row[3] or 1, row[4] or 0, row[0].name.lower()))
+            counters: dict[int, int] = {}
+            for index, row in enumerate(rows):
+                season = row[3] or 1
+                number = row[4]
+                if number is None:
+                    counters[season] = counters.get(season, 0) + 1
+                    number = counters[season]
+                else:
+                    counters[season] = max(counters.get(season, 0), number)
+                rows[index] = (row[0], row[1], row[2], season, number)
+            show_files[owner] = rows
+
+        # one metadata lookup per movie and per show, in parallel
+        jobs: dict[str, tuple[str, str, int | None, str]] = {}
+        for path, _st, _data in movies_rows:
+            rel = path.relative_to(root).as_posix()
+            info = describe(path)
+            jobs[rel] = (rel, info["title"], info["year"], info["kind"])
+        for owner, meta in show_meta.items():
+            jobs[owner] = (owner, meta["title"], meta["year"], "series")
+
+        art_gate = asyncio.Semaphore(4)
+
+        async def job(key: str) -> tuple[str, dict[str, Any]]:
+            async with art_gate:
+                return key, await art_for(*jobs[key])
+
+        arts = dict(await asyncio.gather(*(job(key) for key in jobs)))
+
+        items: list[dict[str, Any]] = []
+        movie_items: list[dict[str, Any]] = []
+        for path, st, data in movies_rows:
+            rel = path.relative_to(root).as_posix()
+            info = describe(path)
+            info["container"] = path.suffix.lower().lstrip(".")
+            item = _make_item(path, root, st, data, info, arts[rel])
+            items.append(item)
+            movie_items.append(item)
+
+        shows: list[dict[str, Any]] = []
+        for owner, meta in show_meta.items():
+            show_id = item_id(owner)
+            art = arts[owner]
+            episodes: list[dict[str, Any]] = []
+            for path, st, data, season, number in show_files.get(owner, []):
+                info = describe(path)
+                info["container"] = path.suffix.lower().lstrip(".")
+                label = episode_title_for(path.name, meta["title"], number or 1)
+                info.update(title=label, year=meta["year"], kind="series")
+                extra = {
+                    "season": season or 1,
+                    "episode": number or 1,
+                    "episodeTitle": label,
+                    "showTitle": meta["title"],
+                    "showId": show_id,
+                }
+                episode = _make_item(path, root, st, data, info, art, extra)
+                episodes.append(episode)
+                items.append(episode)
+            if not episodes:
+                continue
+            episodes.sort(key=lambda ep: (ep["season"], ep["episode"], ep["title"].lower()))
+            seasons: dict[int, list[dict[str, Any]]] = {}
+            for episode in episodes:
+                seasons.setdefault(episode["season"], []).append(episode)
+            shows.append({
+                "id": show_id,
+                "kind": "series",
+                "title": meta["title"],
+                "year": meta["year"],
+                **_art_fields(art),
+                "seasons": [
+                    {"season": season, "episodes": eps}
+                    for season, eps in sorted(seasons.items())
+                ],
+                "episodeCount": len(episodes),
+                "size": sum(ep["size"] for ep in episodes),
+                "mtime": max(ep["mtime"] for ep in episodes),
+            })
+
+        items.sort(key=lambda item: item["mtime"], reverse=True)
+        movie_items.sort(key=lambda item: item["mtime"], reverse=True)
+        shows.sort(key=lambda show: show["mtime"], reverse=True)
+        result = {"items": items, "movies": movie_items, "shows": shows}
+        _library_cache.update(key=cache_key, at=time.monotonic(), data=result)
+        return result
+
+
+async def show_detail(show_id: str) -> dict[str, Any]:
+    """A show and its seasons/episodes."""
+    data = await library()
+    for show in data.get("shows") or []:
+        if show["id"] == show_id:
+            return {"show": show}
+    raise HTTPException(404, "No such show")
 
 
 async def detail(file_id: str) -> dict[str, Any]:
@@ -615,7 +941,7 @@ def _body(path: Path, start: int, length: int) -> Iterator[bytes]:
         with path.open("rb") as fh:
             fh.seek(start)
             while length > 0:
-                chunk = fh.read(min(262144, length))
+                chunk = fh.read(min(1 << 20, length))
                 if not chunk:
                     return
                 length -= len(chunk)
@@ -655,7 +981,8 @@ async def stream_response(file_id: str, request: Request) -> Response:
         "Content-Length": str(length),
         "Content-Type": mtype,
         "ETag": etag,
-        "Cache-Control": "no-store",
+        "Last-Modified": time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(st.st_mtime)),
+        "Cache-Control": "private, max-age=3600",
     }
     if status == 206:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
@@ -732,18 +1059,114 @@ def artwork_svg(file_id: str, title: str, wide: bool) -> Response:
     return Response(svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
 
 
+def _art_title(path: Path) -> str:
+    """Show name for episodes, release title for movies."""
+    if episode_info(path.name):
+        try:
+            rel = path.relative_to(download_dir())
+            if rel.parent != Path("."):
+                folder = _show_folder_for(rel.parent)
+                title, _ = show_title_for(folder.name)
+                if title:
+                    return title
+        except ValueError:
+            pass
+        title, _ = show_title_for(path.name)
+        return title
+    return describe(path)["title"]
+
+
 async def poster_svg(file_id: str) -> Response:
     path = resolve(file_id)
     if path is None:
         raise HTTPException(404, "No such file")
-    return artwork_svg(file_id, describe(path)["title"], wide=False)
+    return artwork_svg(file_id, _art_title(path), wide=False)
 
 
 async def backdrop_svg(file_id: str) -> Response:
     path = resolve(file_id)
     if path is None:
         raise HTTPException(404, "No such file")
-    return artwork_svg(file_id, describe(path)["title"], wide=True)
+    return artwork_svg(file_id, _art_title(path), wide=True)
+
+
+# ----------------------------------------------------------- art / thumbs
+
+
+async def art_proxy(url: str) -> Response:
+    """Cache a TMDB or Cinemeta image on disk and serve it with long headers."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.netloc not in ART_HOSTS:
+        raise HTTPException(400, "Artwork host is not allowed")
+    digest = hashlib.sha1(url.encode()).hexdigest()
+    target = ART_ROOT / digest
+    mtype = mimetypes.guess_type(parsed.path)[0] or "image/jpeg"
+    headers = {"Cache-Control": "public, max-age=2592000, immutable"}
+    if target.is_file():
+        return FileResponse(target, media_type=mtype, headers=headers)
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            response = await client.get(url)
+    except Exception as exc:
+        raise HTTPException(404, "Artwork unavailable") from exc
+    if response.status_code != 200 or not response.content:
+        raise HTTPException(404, "Artwork unavailable")
+    kind = (response.headers.get("content-type") or mtype).split(";")[0].strip()
+    if not kind.startswith("image/"):
+        kind = "image/jpeg"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_bytes(response.content)
+        tmp.replace(target)
+    except OSError:
+        pass
+    return Response(response.content, media_type=kind, headers=headers)
+
+
+async def thumb_jpeg(file_id: str) -> Response:
+    """A small cached frame for cards that have no catalogue poster."""
+    path = resolve(file_id)
+    if path is None:
+        raise HTTPException(404, "No such file")
+    try:
+        st = path.stat()
+    except OSError:
+        raise HTTPException(404, "No such file") from None
+    target = THUMB_ROOT / f"{file_id}-{int(st.st_mtime)}.jpg"
+    headers = {"Cache-Control": "public, max-age=604800"}
+    if target.is_file():
+        return FileResponse(target, media_type="image/jpeg", headers=headers)
+    binary = ffmpeg_bin()
+    if not binary:
+        raise HTTPException(404, "ffmpeg is not installed")
+    async with _thumb_gate:
+        if target.is_file():
+            return FileResponse(target, media_type="image/jpeg", headers=headers)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HTTPException(404, "Thumbnail unavailable") from exc
+        tmp = THUMB_ROOT / f"{file_id}-{int(st.st_mtime)}.tmp.jpg"
+        for seek in ("3", "0"):
+            proc = await asyncio.create_subprocess_exec(
+                binary, "-v", "error", "-ss", seek, "-i", str(path),
+                "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", "-y", str(tmp),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+            if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                try:
+                    tmp.replace(target)
+                except OSError:
+                    pass
+                return FileResponse(target, media_type="image/jpeg", headers=headers)
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    raise HTTPException(404, "Thumbnail unavailable")
 
 
 # --------------------------------------------------------------- sessions
@@ -802,7 +1225,8 @@ async def start_session(file_id: str, audio: int, start: float) -> dict[str, Any
     session = secrets.token_hex(8)
     directory = HLS_ROOT / session
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(directory, 0o700)
     except OSError as exc:
         raise HTTPException(500, f"Cannot create {directory}: {exc}") from exc
     log = directory / "ffmpeg.log"

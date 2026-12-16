@@ -7,6 +7,16 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = PROJECT_ROOT / "static"
+VERSION = "2.0.0"
+GITHUB_REPO = os.environ.get("SHELF_GITHUB_REPO", "ortiqolabs/shelf")
+
+# app-level settings (player, server URL, auto update) and profile state
+APP_SETTINGS = Path(
+    os.environ.get("SHELF_SETTINGS_FILE", Path.home() / ".config" / "shelf" / "settings.json")
+)
+PROFILES_FILE = Path(
+    os.environ.get("SHELF_PROFILES_FILE", Path.home() / ".config" / "shelf" / "profiles.json")
+)
 
 ARIA2_CONF = Path(
     os.environ.get("SHELF_ARIA2_CONF", Path.home() / ".config" / "aria2" / "aria2.conf")

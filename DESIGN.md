@@ -35,3 +35,22 @@ shelves in a dark room — so the surfaces are graphite, and amber means traffic
 Refused on purpose: sparklines, stat tiles, gradient text, glass, emoji icons.
 
 Detector: `impeccable detect` on the three source files reports zero findings.
+
+
+## v2 UI additions
+
+- Left rail is the single navigation: Movies, Shows, My List, Continue,
+  Downloads, Settings. Downloads and Settings share the same rail shell and
+  sticky stage header so the surface feels like one product.
+- Movies and Shows are card grids, not rails. Recently added is gone. Show
+  folders are auto-grouped into seasons; episode rows carry progress and watched
+  state.
+- The top search is a native `type="search"` input (TV keyboards including
+  voice input work without a custom overlay). Focus is always visible with a
+  3px amber ring plus a lifted poster; arrow keys move spatially for remotes.
+- Profiles open behind a full-screen "Who's watching?" gate with eight flat
+  generated avatars (fox, panda, cat, robot, alien, ghost, bear, rocket).
+- Status stays an icon or a small dot + word in the rail and header. VLC handoff
+  is a compact dialog with retry, `.m3u` download and "Play in browser".
+- Toasts announce download starts, progress and completion; browser
+  notifications mirror them when permission is granted.

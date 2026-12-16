@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import re
 import secrets
 import shutil
 import time
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import (
@@ -17,22 +18,38 @@ from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
+    Response,
     StreamingResponse,
 )
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
+from typing import Any
+
 from pydantic import BaseModel
 
-from . import config, media, settings
+from . import config, media, profiles, settings, updater
 from .aria2 import Aria2, summary
 from .qbittorrent import QB_PREFIX, QbError, Qbittorrent
 
 IDLE_SECONDS = config.IDLE_SECONDS
 
 app = FastAPI(title="Shelf", docs_url=None, redoc_url=None)
+class SelectiveGZip(GZipMiddleware):
+    """Compress JSON library payloads only; media bytes stay untouched."""
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "") if scope.get("type") == "http" else ""
+        if not path.startswith(("/api/library", "/api/show/", "/api/media/", "/api/state")):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
+app.add_middleware(SelectiveGZip, minimum_size=800)
 aria2 = Aria2()
 qb = Qbittorrent()
 
-state = {"last_seen": time.time(), "streams": 0}
+state = {"last_seen": time.time(), "streams": 0, "auto_task": None}
 
 
 class AddBody(BaseModel):
@@ -49,6 +66,19 @@ class SettingsBody(BaseModel):
     downloadDir: str | None = None
     maxConcurrent: int | None = None
     maxDownloadLimit: str | None = None
+    player: str | None = None
+    serverUrl: str | None = None
+    autoUpdate: Any | None = None
+
+
+class ProfileBody(BaseModel):
+    name: str = ""
+    avatar: str | None = None
+
+
+class ProgressBody(BaseModel):
+    position: float = 0.0
+    duration: float = 0.0
 
 
 class PlayerBody(BaseModel):
@@ -57,13 +87,45 @@ class PlayerBody(BaseModel):
     start: float = 0.0
 
 
+CSP = (
+    "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+    "style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+)
+
+
+@app.middleware("http")
+async def security(request: Request, call_next):
+    """Headers, CSRF origin guard, and no media sniffing."""
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin and urlparse(origin).netloc != request.headers.get("host", ""):
+            return JSONResponse({"detail": "Cross-origin request blocked"}, status_code=403)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=()")
+    response.headers.setdefault("Content-Security-Policy", CSP)
+    if (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").startswith("https")
+    ):
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
 @app.middleware("http")
 async def track_and_cache(request, call_next):
     """Cache the shell, and note activity so the idle watchdog knows."""
     state["last_seen"] = time.time()
     response = await call_next(request)
     path = request.url.path
-    if path.startswith("/api/") or path.startswith("/hls/"):
+    if path.startswith(("/api/art", "/api/thumb", "/api/avatar")):
+        pass
+    elif path.startswith("/api/stream/"):
+        response.headers.setdefault("Cache-Control", "private, max-age=3600")
+    elif path.startswith("/api/") or path.startswith("/hls/"):
         response.headers["Cache-Control"] = "no-store"
     elif path in ("/", "/index.html", "/theater", "/settings"):
         response.headers["Cache-Control"] = "no-cache"
@@ -82,12 +144,20 @@ async def require_token(request: Request, call_next):
     supplied = query or request.headers.get("x-shelf-token") or request.cookies.get("shelf_token")
     if supplied and secrets.compare_digest(supplied, token):
         if query:
+            # players like VLC cannot follow the cookie redirect on a media URL
+            if request.url.path.startswith(("/api/stream/", "/api/playlist/")):
+                return await call_next(request)
             response = RedirectResponse(_strip_token(request), status_code=307)
+            secure = (
+                request.url.scheme == "https"
+                or request.headers.get("x-forwarded-proto", "").startswith("https")
+            )
             response.set_cookie(
                 "shelf_token",
                 token,
                 max_age=31536000,
                 httponly=True,
+                secure=secure,
                 samesite="lax",
                 path="/",
             )
@@ -142,10 +212,22 @@ def _torrent_link(link: str) -> bool:
     return link.lower().startswith("magnet:") or urlparse(link).path.lower().endswith(".torrent")
 
 
+def _safe_link(link: str) -> bool:
+    """Only remote schemes: no file://, ftp:// or local paths into aria2."""
+    if not link or len(link) > 8192 or any(ord(ch) < 32 for ch in link):
+        return False
+    if link.lower().startswith("magnet:?"):
+        return True
+    parsed = urlparse(link)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
 async def watchdog() -> None:
     """Exit when nobody is looking. systemd wakes us on the next request."""
     while True:
         await asyncio.sleep(30)
+        if IDLE_SECONDS <= 0:
+            continue
         idle = time.time() - state["last_seen"]
         if state["streams"] == 0 and media.active_streams() == 0 and idle > IDLE_SECONDS:
             print("shelf: idle, going to sleep", flush=True)
@@ -155,11 +237,15 @@ async def watchdog() -> None:
 @app.on_event("startup")
 async def start_watchdog() -> None:
     asyncio.create_task(watchdog())
+    state["auto_task"] = asyncio.create_task(updater.auto_update_loop())
     await media.startup()
 
 
 @app.on_event("shutdown")
 async def stop_theater() -> None:
+    task = state.get("auto_task")
+    if task is not None:
+        task.cancel()
     await media.shutdown()
 
 
@@ -219,6 +305,10 @@ async def add(body: AddBody, request: Request) -> dict:
         )
     # a pasted list is fine: every link starts its own transfer
     links = [x for x in re.split(r"\s+", raw) if x]
+    if len(links) > 50:
+        raise HTTPException(400, "Too many links at once")
+    if not all(_safe_link(link) for link in links):
+        raise HTTPException(400, "Only magnet, http and https links are accepted")
     if body.engine == "qbittorrent":
         if not qb.enabled:
             raise HTTPException(400, "qBittorrent is not configured")
@@ -320,11 +410,33 @@ async def get_settings() -> dict:
 @app.put("/api/settings")
 async def put_settings(body: SettingsBody):
     payload = body.model_dump(exclude_none=True)
+    aria_fields = {
+        key: payload[key]
+        for key in ("downloadDir", "maxConcurrent", "maxDownloadLimit")
+        if key in payload
+    }
+    app_fields = {
+        key: payload[key]
+        for key in ("player", "serverUrl", "autoUpdate")
+        if key in payload
+    }
+    if not aria_fields and not app_fields:
+        return JSONResponse(status_code=400, content={"detail": "Nothing to change", "field": None})
     try:
-        return await settings.save(aria2, payload)
+        app_updates = settings.validate_app(app_fields) if app_fields else None
+        aria_updates = settings.validate(aria_fields) if aria_fields else None
     except settings.SettingsError as exc:
-        field = next(iter(payload), None)
-        return JSONResponse(status_code=400, content={"detail": str(exc), "field": field})
+        keys = list(aria_fields) + list(app_fields)
+        return JSONResponse(status_code=400, content={"detail": str(exc), "field": keys[0] if keys else None})
+    if app_updates is not None:
+        settings.save_app(app_updates)
+    if aria_updates is not None:
+        try:
+            await settings.apply(aria2, aria_updates)
+            settings.write(aria_updates)
+        except settings.SettingsError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc), "field": next(iter(aria_fields), None)})
+    return settings.current()
 
 
 @app.get("/settings", include_in_schema=False)
@@ -352,14 +464,28 @@ async def pause_or_resume_everything(verb: str) -> dict:
     return {"ok": True}
 
 
+@app.get("/api/health")
+async def health() -> dict:
+    return {"ok": True, "name": "Shelf", "version": config.VERSION}
+
+
 @app.get("/api/library")
 async def get_library() -> dict:
     return await media.library()
 
 
+@app.get("/api/show/{show_id}")
+async def get_show(show_id: str) -> dict:
+    return await media.show_detail(show_id)
+
+
 @app.get("/api/media/{file_id}")
 async def get_media(file_id: str) -> dict:
-    return await media.detail(file_id)
+    data = await media.detail(file_id)
+    if config.TOKEN:
+        # external players need the token inside the URL because they carry no cookie
+        data["directUrl"] = data["directUrl"] + "?token=" + quote(config.TOKEN, safe="")
+    return data
 
 
 @app.api_route("/api/stream/{file_id}", methods=["GET", "HEAD"])
@@ -380,6 +506,175 @@ async def get_poster(file_id: str):
 @app.get("/api/backdrop/{file_id}.svg", include_in_schema=False)
 async def get_backdrop(file_id: str):
     return await media.backdrop_svg(file_id)
+
+
+@app.get("/api/art", include_in_schema=False)
+async def get_art(u: str):
+    return await media.art_proxy(u)
+
+
+@app.get("/api/thumb/{file_id}.jpg", include_in_schema=False)
+async def get_thumb(file_id: str):
+    return await media.thumb_jpeg(file_id)
+
+
+@app.get("/api/playlist/{file_id}.m3u", include_in_schema=False)
+async def get_playlist(file_id: str, request: Request):
+    path = media.resolve(file_id)
+    if path is None:
+        raise HTTPException(404, "No such file")
+    configured = (settings.current().get("serverUrl") or "").strip().rstrip("/")
+    base = configured or str(request.base_url).rstrip("/")
+    url = f"{base}/api/stream/{file_id}"
+    if config.TOKEN:
+        url += f"?token={quote(config.TOKEN, safe='')}"
+    title = re.sub(r"[\x00-\x1f\x7f]+", " ", media.describe(path)["title"]).strip()[:120] or "Shelf"
+    body = f"#EXTM3U\n#EXTINF:-1,{title}\n{url}\n"
+    return Response(
+        body,
+        media_type="audio/x-mpegurl",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'inline; filename="shelf-{file_id}.m3u"',
+        },
+    )
+
+
+# ---------------------------------------------------------------- profiles
+
+
+@app.get("/api/profiles")
+async def get_profiles() -> dict:
+    return {
+        "profiles": profiles.list_profiles(),
+        "avatars": list(profiles.AVATARS),
+        "max": profiles.MAX_PROFILES,
+    }
+
+
+@app.post("/api/profiles")
+async def create_profile(body: ProfileBody):
+    try:
+        profile = profiles.create(body.name, body.avatar)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    return {"profile": profile, "profiles": profiles.list_profiles()}
+
+
+@app.patch("/api/profiles/{profile_id}")
+async def patch_profile(profile_id: str, body: ProfileBody):
+    try:
+        profile = profiles.update(
+            profile_id,
+            name=body.name if body.name else None,
+            avatar=body.avatar,
+        )
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    return {"profile": profile, "profiles": profiles.list_profiles()}
+
+
+@app.delete("/api/profiles/{profile_id}")
+async def remove_profile(profile_id: str):
+    try:
+        profiles.delete(profile_id)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    return {"ok": True, "profiles": profiles.list_profiles()}
+
+
+@app.get("/api/profiles/{profile_id}/state")
+async def profile_state(profile_id: str):
+    try:
+        return profiles.state(profile_id)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+
+@app.put("/api/profiles/{profile_id}/progress/{item_id}")
+async def put_progress(profile_id: str, item_id: str, body: ProgressBody):
+    try:
+        return profiles.set_progress(profile_id, item_id, body.position, body.duration)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.delete("/api/profiles/{profile_id}/progress/{item_id}")
+async def delete_progress(profile_id: str, item_id: str):
+    try:
+        return profiles.clear_progress(profile_id, item_id)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.put("/api/profiles/{profile_id}/watched/{item_id}")
+async def put_watched(profile_id: str, item_id: str):
+    try:
+        return profiles.mark_watched(profile_id, item_id, True)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.delete("/api/profiles/{profile_id}/watched/{item_id}")
+async def delete_watched(profile_id: str, item_id: str):
+    try:
+        return profiles.mark_watched(profile_id, item_id, False)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.put("/api/profiles/{profile_id}/list/{item_id}")
+async def add_to_list(profile_id: str, item_id: str):
+    try:
+        return profiles.list_add(profile_id, item_id)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.delete("/api/profiles/{profile_id}/list/{item_id}")
+async def remove_from_list(profile_id: str, item_id: str):
+    try:
+        return profiles.list_remove(profile_id, item_id)
+    except profiles.ProfileError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.get("/api/avatar/{avatar}.svg", include_in_schema=False)
+async def get_avatar(avatar: str):
+    svg = profiles.avatar_svg(avatar)
+    if svg is None:
+        raise HTTPException(404, "No such avatar")
+    return Response(
+        svg,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
+
+
+# ------------------------------------------------------------------ updates
+
+
+@app.get("/api/update/check")
+async def update_check(force: bool = False) -> dict:
+    return await updater.check(force)
+
+
+@app.post("/api/update/apply")
+async def update_apply(request: Request) -> dict:
+    ip = request.client.host if request.client else ""
+    hits = [t for t in _add_hits.get("update:" + ip, []) if time.monotonic() - t < 60]
+    if len(hits) >= 2:
+        raise HTTPException(429, "Update was requested moments ago; wait a minute")
+    _add_hits["update:" + ip] = hits + [time.monotonic()]
+    result = await updater.apply()
+    if result.get("updated") and os.environ.get("SHELF_RESTART_ON_UPDATE", "1") != "0":
+        async def restart():
+            await asyncio.sleep(1.2)
+            os._exit(0)
+
+        asyncio.create_task(restart())
+        result["restarting"] = True
+    return result
 
 
 @app.post("/api/player/session")

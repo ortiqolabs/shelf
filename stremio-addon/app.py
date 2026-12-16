@@ -9,6 +9,7 @@ import asyncio
 import base64
 import email.utils
 import hashlib
+import hmac
 from datetime import datetime, timezone
 import html
 import io
@@ -17,6 +18,7 @@ import mimetypes
 import os
 import re
 import socket
+import subprocess
 import time
 import urllib.parse
 
@@ -36,6 +38,16 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image, ImageDraw, ImageFont
 
+APP_VERSION = "2.0.0"
+GITHUB_REPO = os.environ.get("SHELF_GITHUB_REPO", "ortiqolabs/shelf")
+RESOLVER = os.environ.get("SHELF_RESOLVER", "https://torrentio.strem.fun").rstrip("/")
+ARIA2_RPC = os.environ.get("SHELF_ARIA2_RPC", "http://127.0.0.1:6800/jsonrpc")
+TRACKERS = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+]
 ROOT = os.path.realpath(os.environ.get("SHELF_ROOT", "/media/Movies_and_Shows"))
 CACHE = os.path.expanduser("~/.cache/shelf-posters")
 MATCH = os.path.join(CACHE, "matches.json")
@@ -90,12 +102,35 @@ last_seen = time.time()
 streams = 0
 
 
+ALLOWED_ORIGIN = os.environ.get("SHELF_ADDON_ORIGIN", "*")
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' https: data:; media-src 'self' blob:; "
+        "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+        "connect-src *; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
+    ),
+}
+
+
 @app.middleware("http")
 async def cors(request: Request, call_next):
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin and urllib.parse.urlparse(origin).netloc != request.headers.get("host", ""):
+            return JSONResponse({"detail": "Cross-origin request blocked"}, status_code=403)
     response = await call_next(request)
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Expose-Headers"] = "Content-Range, Accept-Ranges, Content-Length"
+    response.headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Range"
+    response.headers["Access-Control-Allow-Methods"] = "GET, HEAD, POST, OPTIONS"
+    response.headers["Access-Control-Expose-Headers"] = "Content-Range, Accept-Ranges, Content-Length, ETag"
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    if request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").startswith("https"):
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
@@ -105,7 +140,7 @@ def token(rel: str) -> str:
 
 
 def untoken(tok: str) -> str:
-    if not tok.startswith("shelf"):
+    if not tok.startswith("shelf") or len(tok) > 1024:
         raise HTTPException(404, "bad id")
     raw = tok[5:]
     raw += "=" * (-len(raw) % 4)
@@ -170,7 +205,7 @@ def decode_cfg(tok: str) -> dict:
 async def cfg_prefix(request: Request, call_next):
     """`/c/<cfg>/...` carries per-install settings; strip it before routing."""
     path = request.scope.get("path", "")
-    match = re.match(r"^/c/([A-Za-z0-9_-]+)(/.*)?$", path)
+    match = re.match(r"^/c/([A-Za-z0-9_-]{1,2048})(/.*)?$", path)
     if match:
         request.state.cfg_token = match.group(1)
         request.state.cfg = decode_cfg(match.group(1))
@@ -189,6 +224,16 @@ def cfg_name(request: Request) -> str:
     cfg = getattr(request.state, "cfg", None) or {}
     name = str(cfg.get("n") or "").strip()
     return name[:40] or DEFAULT_NAME
+
+
+def cfg_player(request: Request) -> str:
+    cfg = getattr(request.state, "cfg", None) or {}
+    return "inbuilt" if cfg.get("p") == "inbuilt" else "vlc"
+
+
+def poster_url(request: Request, title: str, year, rel: str) -> str:
+    key = hashlib.sha1(str(rel).encode()).hexdigest()[:16]
+    return f"{base_url(request)}/poster/{key}.png"
 
 
 def released_ms(value):
@@ -220,7 +265,10 @@ def base_url(request: Request) -> str:
         base = str(override).rstrip("/")
     else:
         host = request.headers.get("host") or "127.0.0.1:7020"
-        base = f"http://{host}"
+        scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+        if scheme not in ("http", "https"):
+            scheme = "http"
+        base = f"{scheme}://{host}"
     tok = getattr(request.state, "cfg_token", None)
     return f"{base}/c/{tok}" if tok else base
 
@@ -242,7 +290,7 @@ def _load_matches():
 
 
 def _save_matches():
-    os.makedirs(CACHE, exist_ok=True)
+    os.makedirs(os.path.dirname(MATCH) or CACHE, exist_ok=True)
     tmp = MATCH + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(_matches, fh)
@@ -597,13 +645,57 @@ def is_partial(path: str, open_paths: set[str], rpc_ok: bool) -> bool:
     return False
 
 
+def video_entries(directory: str):
+    """Every non-hidden video under a directory, season subfolders included."""
+    found = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(directory):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for name in sorted(filenames):
+                if name.startswith("."):
+                    continue
+                if os.path.splitext(name)[1].lower() in VIDEO:
+                    found.append(os.path.join(dirpath, name))
+    except OSError:
+        return []
+    return found
+
+
+def episode_match(path: str):
+    return EP.search(os.path.basename(path))
+
+
+class VideoEntry:
+    """A path that quacks enough like os.DirEntry for the scan callers."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.name = os.path.basename(path)
+
+    def stat(self):
+        return os.stat(self.path)
+
+
 def scan(open_paths: set[str], rpc_ok: bool):
     movies, shows = [], {}
 
     def usable(path: str) -> bool:
         return not is_partial(path, open_paths, rpc_ok)
 
-    for entry in sorted(os.scandir(ROOT), key=lambda e: e.name.lower()):
+    try:
+        root_entries = sorted(os.scandir(ROOT), key=lambda e: e.name.lower())
+    except OSError:
+        return [], {}
+
+    season_dir = re.compile(r"^(season[ ._-]?\d{1,2}|s\d{1,2}|specials?)$", re.I)
+
+    def show_root_for(ep_path: str) -> str:
+        parent = os.path.dirname(ep_path)
+        if season_dir.match(os.path.basename(parent)):
+            parent = os.path.dirname(parent)
+        return parent
+
+    for entry in root_entries:
         if entry.name.startswith("."):
             continue
         if entry.is_file():
@@ -612,21 +704,109 @@ def scan(open_paths: set[str], rpc_ok: bool):
             continue
         if not entry.is_dir():
             continue
-        episodes = []
-        for sub in os.scandir(entry.path):
-            if sub.is_file() and os.path.splitext(sub.name)[1].lower() in VIDEO:
-                if EP.search(sub.name) and usable(sub.path):
-                    episodes.append(sub)
+        videos = video_entries(entry.path)
+        episodes = [path for path in videos if episode_match(path)]
         if episodes:
-            shows[entry.path] = episodes
+            grouped: dict[str, list[str]] = {}
+            for ep_path in episodes:
+                grouped.setdefault(show_root_for(ep_path), []).append(ep_path)
+            for show_root, eps in grouped.items():
+                shows[show_root] = [VideoEntry(ep) for ep in eps if usable(ep)]
+            # a non-episode video directly beside the show folders is a movie
+            for path in videos:
+                if episode_match(path):
+                    continue
+                owner = show_root_for(path)
+                if owner == entry.path and os.path.dirname(path) == entry.path and usable(path):
+                    movies.append(VideoEntry(path))
         else:
-            for sub in os.scandir(entry.path):
-                if sub.is_file() and os.path.splitext(sub.name)[1].lower() in VIDEO:
-                    if usable(sub.path):
-                        movies.append(sub)
+            for path in videos:
+                if usable(path):
+                    movies.append(VideoEntry(path))
 
     movies.sort(key=lambda e: e.stat().st_mtime, reverse=True)
     return movies, shows
+
+
+def series_episode(path: str, season: int, episode: int) -> str:
+    """Find one episode file inside a show folder, at any depth."""
+    for video in video_entries(path):
+        hit = episode_match(video)
+        if hit and (int(hit.group(1)), int(hit.group(2))) == (season, episode):
+            return video
+    return path
+
+
+SECRET_PATH = os.path.expanduser("~/.config/shelf/.addon-secret")
+
+
+def signing_key() -> bytes:
+    env = os.environ.get("SHELF_ADDON_SECRET", "").strip()
+    if env:
+        return env.encode()
+    try:
+        with open(SECRET_PATH) as fh:
+            value = fh.read().strip()
+            if len(value) >= 32:
+                return value.encode()
+    except OSError:
+        pass
+    value = base64.urlsafe_b64encode(os.urandom(32)).decode()
+    try:
+        os.makedirs(os.path.dirname(SECRET_PATH), exist_ok=True)
+        with open(SECRET_PATH, "w") as fh:
+            fh.write(value)
+        os.chmod(SECRET_PATH, 0o600)
+    except OSError:
+        pass
+    return value.encode()
+
+
+def sign_request(payload: dict) -> str:
+    payload = dict(payload)
+    payload["t"] = int(time.time())
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+    body = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    sig = hmac.new(signing_key(), body.encode(), hashlib.sha256).hexdigest()[:24]
+    return f"{body}.{sig}"
+
+
+def verify_request(tok: str, max_age: int = 24 * 3600) -> dict | None:
+    if not tok or "." not in tok or len(tok) > 4096:
+        return None
+    body, _, sig = tok.rpartition(".")
+    expected = hmac.new(signing_key(), body.encode(), hashlib.sha256).hexdigest()[:24]
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        raw = body + "=" * (-len(body) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(raw.encode()).decode())
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    stamp = payload.get("t")
+    if not isinstance(stamp, int) or stamp > time.time() + 300 or time.time() - stamp > max_age:
+        return None
+    return payload
+
+
+REQUEST_PREFIX = "shelfreq_"
+
+
+def _safe_text(value, limit=200) -> str:
+    text = str(value or "").strip()
+    return text[:limit]
+
+
+def _safe_year(value) -> str:
+    match = re.search(r"(19|20)\d{2}", str(value or ""))
+    return match.group(0) if match else ""
+
+
+def _safe_imdb(value) -> str:
+    text = str(value or "").strip()
+    return text if re.fullmatch(r"tt\d{5,12}", text) else ""
 
 
 @app.get("/manifest.json")
@@ -634,7 +814,7 @@ async def manifest(request: Request):
     return JSONResponse(
         {
             "id": "org.shelf.media",
-            "version": "1.2.3",
+            "version": APP_VERSION,
             "name": cfg_name(request),
             "description": f"Movies and shows from {cfg_name(request)}.",
             "types": ["movie", "series"],
@@ -657,12 +837,22 @@ async def manifest(request: Request):
     )
 
 
+def _query_text(extra: str) -> str:
+    m = re.search(r"search=([^&]+)", extra or "")
+    if not m:
+        return ""
+    txt = urllib.parse.unquote_plus(m.group(1))
+    return re.sub(r"\s+", " ", txt).strip()[:80]
+
+
 @app.get("/catalog/{kind}/{cid}.json")
 @app.get("/catalog/{kind}/{cid}/{extra}.json")
 async def catalog(kind: str, cid: str, request: Request, extra: str = ""):
-    last = time.time()
-    m = re.search(r"search=([^&.]+)", extra)
-    needle = m.group(1).replace("%20", " ").lower() if m else ""
+    global last_seen
+    last_seen = time.time()
+    if kind not in ("movie", "series") or cid != "shelf":
+        raise HTTPException(404, "Unknown catalog")
+    needle = _query_text(extra).lower()
 
     open_paths, rpc_ok = await aria2_open_paths()
     movies, shows = await asyncio.to_thread(scan, open_paths, rpc_ok)
@@ -687,7 +877,9 @@ async def catalog(kind: str, cid: str, request: Request, extra: str = ""):
         return_exceptions=True,
     )
     metas = []
+    have = set()
     for (entry, title, year, rel, kind_), poster in zip(picked, covers):
+        have.add((norm(title), str(year or "")))
         metas.append({
             "id": token(rel),
             "type": kind_,
@@ -696,11 +888,77 @@ async def catalog(kind: str, cid: str, request: Request, extra: str = ""):
             "posterShape": "poster",
             "releaseInfo": year or "",
         })
+
+    # Search also asks Cinemeta for movies that are not in the shelf yet.
+    if needle and kind == "movie" and len(needle) >= 2:
+        remote = await get_json(
+            f"{CINEMETA}/catalog/movie/top/search={urllib.parse.quote(needle)}.json",
+            tries=2,
+        )
+        for item in (remote.get("metas") or [])[:24]:
+            title = _safe_text(item.get("name"), 120)
+            imdb = _safe_imdb(item.get("id"))
+            if not title or not imdb:
+                continue
+            year = _safe_year(item.get("releaseInfo") or item.get("year"))
+            if (norm(title), year) in have or any(
+                norm(title) == norm(existing.get("name", "")) for existing in metas if existing.get("type") == "movie"
+            ):
+                continue
+            req_id = REQUEST_PREFIX + sign_request({"k": "movie", "n": title, "y": year, "i": imdb})
+            metas.append({
+                "id": req_id,
+                "type": "movie",
+                "name": title,
+                "poster": item.get("poster") or poster_url(request, title, year or None, title),
+                "posterShape": "poster",
+                "releaseInfo": f"{year} · Start download" if year else "Start download",
+            })
+            if len(metas) >= 300:
+                break
     return JSONResponse({"metas": metas[:300]})
+
+
+async def request_meta(kind: str, mid: str) -> dict:
+    payload = verify_request(mid[len(REQUEST_PREFIX):])
+    if not payload:
+        raise HTTPException(404, "Unknown request")
+    title = _safe_text(payload.get("n"), 120)
+    year = _safe_year(payload.get("y"))
+    imdb = _safe_imdb(payload.get("i"))
+    if not title or not imdb:
+        raise HTTPException(404, "Unknown request")
+    out = {
+        "id": mid,
+        "type": "movie",
+        "name": title,
+        "poster": f"https://images.metahub.space/poster/medium/{imdb}/img",
+        "posterShape": "poster",
+        "releaseInfo": year,
+        "description": "Not in your Shelf yet. Pick Start download below to fetch it.",
+    }
+    try:
+        remote = await get_json(f"{CINEMETA}/meta/movie/{imdb}.json", tries=2)
+        cm = remote.get("meta") or {}
+        for key in ("description", "background", "logo", "genres", "cast", "director", "runtime", "imdbRating"):
+            if cm.get(key):
+                out[key] = cm[key]
+        if cm.get("name"):
+            out["name"] = _safe_text(cm["name"], 120)
+    except Exception:
+        pass
+    out["description"] = (out.get("description") or "") + "\n\nStart download adds it to Shelf."
+    return out
 
 
 @app.get("/meta/{kind}/{mid}.json")
 async def meta(kind: str, mid: str, request: Request):
+    global last_seen
+    last_seen = time.time()
+    if kind not in ("movie", "series"):
+        raise HTTPException(404, "Unknown type")
+    if mid.startswith(REQUEST_PREFIX):
+        return JSONResponse({"meta": await request_meta(kind, mid)})
     path = untoken(mid)
     title, year = clean_title(os.path.basename(path))
     rel = os.path.relpath(path, ROOT)
@@ -725,49 +983,84 @@ async def meta(kind: str, mid: str, request: Request):
         out["releaseInfo"] = extra["releaseInfo"]
     if kind == "series":
         videos = []
-        for ep in sorted(os.scandir(path), key=lambda e: e.name.lower()):
-            if not ep.is_file() or os.path.splitext(ep.name)[1].lower() not in VIDEO:
+        seen = set()
+        for index, ep_path in enumerate(video_entries(path)):
+            if is_partial(ep_path, *await aria2_open_paths()):
                 continue
-            hit = EP.search(ep.name)
-            season, number = (int(hit.group(1)), int(hit.group(2))) if hit else (1, len(videos) + 1)
-            label, _ = clean_title(ep.name)
+            ep_name = os.path.basename(ep_path)
+            hit = EP.search(ep_name)
+            season, number = (int(hit.group(1)), int(hit.group(2))) if hit else (1, index + 1)
+            if (season, number) in seen:
+                continue
+            seen.add((season, number))
+            label, _ = clean_title(EP.sub(" ", ep_name))
             videos.append({
                 "id": f"{mid}:{season}:{number}",
                 "title": label,
                 "season": season,
                 "episode": number,
             })
+        videos.sort(key=lambda v: (v["season"], v["episode"]))
         out["videos"] = videos
     return JSONResponse({"meta": out})
 
 
 @app.get("/stream/{kind}/{sid}.json")
 async def stream(kind: str, sid: str, request: Request):
+    if kind not in ("movie", "series"):
+        raise HTTPException(404, "Unknown type")
+    if sid.startswith(REQUEST_PREFIX):
+        payload = verify_request(sid[len(REQUEST_PREFIX):])
+        if not payload or payload.get("k") != "movie":
+            raise HTTPException(404, "Unknown request")
+        title = _safe_text(payload.get("n"), 120)
+        year = _safe_year(payload.get("y"))
+        # re-sign with a fresh timestamp so the one-hour download link never expires early
+        fresh = sign_request({
+            "k": "movie",
+            "n": title,
+            "y": year,
+            "i": _safe_imdb(payload.get("i")),
+        })
+        external = f"{base_url(request)}/request/{urllib.parse.quote(fresh, safe='')}"
+        return JSONResponse({
+            "streams": [{
+                "name": "Shelf",
+                "title": f"Start download · {title}{f' ({year})' if year else ''}",
+                "externalUrl": external,
+                "behaviorHints": {"notWebReady": True},
+            }]
+        })
     parts = sid.split(":")
     path = untoken(parts[0])
     if kind == "series" and len(parts) == 3:
-        season, episode = int(parts[1]), int(parts[2])
-        for ep in os.scandir(path):
-            hit = EP.search(ep.name)
-            if hit and (int(hit.group(1)), int(hit.group(2))) == (season, episode):
-                path = ep.path
-                break
+        try:
+            season, episode = int(parts[1]), int(parts[2])
+        except ValueError:
+            raise HTTPException(404, "Unknown episode") from None
+        path = series_episode(path, season, episode)
     rel = os.path.relpath(path, ROOT)
     name = os.path.basename(path)
-    ext = os.path.splitext(name)[1].lower()
     url = f"{base_url(request)}/play/{token(rel)}/{urllib.parse.quote(name, safe='')}"
-    return JSONResponse({
-        "streams": [{
-            "name": "Shelf",
-            "title": f"{name}\n{os.path.getsize(path) / 2**30:.2f} GB",
-            "url": url,
-            "behaviorHints": {
-                "notWebReady": True,
-                "filename": name,
-                "videoSize": os.path.getsize(path),
-            },
-        }]
-    })
+    size = os.path.getsize(path)
+    direct = {
+        "name": "Shelf",
+        "title": f"{name}\n{size / 2**30:.2f} GB",
+        "url": url,
+        "behaviorHints": {
+            "notWebReady": True,
+            "filename": name,
+            "videoSize": size,
+        },
+    }
+    vlc = {
+        "name": "Shelf · VLC",
+        "title": f"Open in VLC · {name}",
+        "externalUrl": f"vlc://{url}",
+        "behaviorHints": {"notWebReady": True, "filename": name, "videoSize": size},
+    }
+    streams = [vlc, direct] if cfg_player(request) == "vlc" else [direct, vlc]
+    return JSONResponse({"streams": streams})
 
 
 @app.get("/subtitles/{kind}/{sid}.json")
@@ -776,15 +1069,18 @@ async def subtitles(kind: str, sid: str, request: Request, extra: str = ""):
     parts = sid.split(":")
     path = untoken(parts[0])
     if kind == "series" and len(parts) == 3:
-        season, episode = int(parts[1]), int(parts[2])
-        for ep in os.scandir(path):
-            hit = EP.search(ep.name)
-            if hit and (int(hit.group(1)), int(hit.group(2))) == (season, episode):
-                path = ep.path
-                break
+        try:
+            season, episode = int(parts[1]), int(parts[2])
+        except ValueError:
+            raise HTTPException(404, "Unknown episode") from None
+        path = series_episode(path, season, episode)
     stem = os.path.splitext(path)[0]
     out = []
-    for extra_file in sorted(os.scandir(os.path.dirname(path) or "."), key=lambda e: e.name):
+    try:
+        siblings = sorted(os.scandir(os.path.dirname(path) or "."), key=lambda e: e.name)
+    except OSError:
+        siblings = []
+    for extra_file in siblings:
         if not extra_file.is_file():
             continue
         name, ext = os.path.splitext(extra_file.name)
@@ -794,7 +1090,7 @@ async def subtitles(kind: str, sid: str, request: Request, extra: str = ""):
         lang = "eng"
         tag = name[len(os.path.basename(stem)):].strip(" ._-[]")
         if tag:
-            lang = tag[:3].lower()
+            lang = re.sub(r"[^a-z]", "", tag.lower())[:3] or "eng"
         out.append({
             "id": token(rel),
             "url": f"{base_url(request)}/subs/{token(rel)}/{urllib.parse.quote(extra_file.name, safe='')}",
@@ -806,7 +1102,7 @@ async def subtitles(kind: str, sid: str, request: Request, extra: str = ""):
 # ------------------------------------------------------------------- file data
 
 
-def file_iter(path: str, start: int, length: int, chunk: int = 1 << 20):
+def file_iter(path: str, start: int, length: int, chunk: int = 1 << 21):
     with open(path, "rb") as fh:
         fh.seek(start)
         left = length
@@ -852,9 +1148,12 @@ async def play(tok: str, name: str, request: Request):
     global last_seen, streams
     path = untoken(tok)
     size = os.path.getsize(path)
-    mtype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    actual = os.path.basename(path)
+    mtype = mimetypes.guess_type(actual)[0] or "application/octet-stream"
     if mtype in ("application/x-matroska",):
         mtype = "video/x-matroska"
+    if not mtype.startswith("video/"):
+        mtype = "application/octet-stream"
 
     stat_info = os.stat(path)
     etag = f'"{size:x}-{int(stat_info.st_mtime):x}"'
@@ -871,8 +1170,8 @@ async def play(tok: str, name: str, request: Request):
         "Accept-Ranges": "bytes",
         "Content-Length": str(length),
         "Content-Type": mtype,
-        "Content-Disposition": f"inline; filename*=UTF-8''{urllib.parse.quote(name)}",
-        "Cache-Control": "public, max-age=0, must-revalidate",
+        "Content-Disposition": f"inline; filename*=UTF-8''{urllib.parse.quote(actual)}",
+        "Cache-Control": "private, max-age=3600",
         "ETag": etag,
         "Last-Modified": email.utils.formatdate(stat_info.st_mtime, usegmt=True),
     }
@@ -992,6 +1291,8 @@ def make_logo() -> bytes:
 async def poster(key: str):
     if key == "shelf":
         return Response(content=make_logo(), media_type="image/png", headers={"Cache-Control": "public, max-age=604800"})
+    if not re.fullmatch(r"[0-9a-f]{16}", key):
+        raise HTTPException(404, "no poster")
     cached = os.path.join(CACHE, key + ".png")
     if os.path.exists(cached):
         return Response(content=open(cached, "rb").read(), media_type="image/png")
@@ -1014,132 +1315,590 @@ async def poster(key: str):
 @app.get("/subs/{tok}/{name}")
 async def subs(tok: str, name: str):
     path = untoken(tok)
-    mtype = mimetypes.guess_type(name)[0] or "text/plain"
-    return Response(content=open(path, "rb").read(), media_type=mtype)
+    if os.path.splitext(path)[1].lower() not in SUBS:
+        raise HTTPException(404, "not a subtitle")
+    if os.path.getsize(path) > 8 << 20:
+        raise HTTPException(413, "subtitle is too large")
+    mtype = "text/vtt" if path.lower().endswith(".vtt") else (mimetypes.guess_type(name)[0] or "text/plain")
+    with open(path, "rb") as fh:
+        body = fh.read()
+    return Response(content=body, media_type=mtype, headers={"Cache-Control": "public, max-age=3600"})
 
 
 @app.get("/health")
 async def health(request: Request):
-    """Fast diagnosis: what the addon sees and what it is hiding right now."""
+    """Minimal connection check; no file names or paths leave the server."""
     open_paths, rpc_ok = await aria2_open_paths()
     movies, shows = await asyncio.to_thread(scan, open_paths, rpc_ok)
-    stale, hidden = [], []
-    for entry in os.scandir(ROOT):
-        if not entry.is_file():
-            continue
-        if os.path.splitext(entry.name)[1].lower() not in VIDEO:
-            continue
-        real = os.path.realpath(entry.path)
-        partial = is_partial(entry.path, open_paths, rpc_ok)
-        if partial and real not in open_paths:
-            stale.append(entry.name)
-        if partial:
-            hidden.append(entry.name)
-    review = []
-    for entry in movies:
-        title, year = clean_title(entry.name)
-        hit = await find_cover("movie", title, year, os.path.relpath(entry.path, ROOT))
-        if not hit.get("id") and not hit.get("tmdb"):
-            review.append(entry.name)
-    for path in shows:
-        title, year = clean_title(os.path.basename(path))
-        hit = await find_cover("series", title, year, os.path.relpath(path, ROOT))
-        if not hit.get("id") and not hit.get("tmdb"):
-            review.append(os.path.basename(path))
-
     return JSONResponse({
-        "root": ROOT,
+        "ok": True,
+        "version": APP_VERSION,
         "movies": len(movies),
         "series": len(shows),
-        "needs_review": review,
         "aria2": {"rpc": rpc_ok, "open": len(open_paths)},
-        "hidden": hidden,
-        "stale_sidecars": stale,
-        "hint": "stale_sidecars are files aria2 no longer tracks; they are hidden only if the RPC is down",
+        "player": cfg_player(request),
     })
 
 
-@app.get("/configure")
-async def configure(request: Request, server: str = "", name: str = ""):
-    host = request.headers.get("host") or "127.0.0.1:7020"
-    home = f"http://{host}"
-    base = (server or home).strip().rstrip("/")
-    if "/c/" in base:
-        base = base.split("/c/")[0]
-    if not re.match(r"^https?://[^/\s]+$", base):
-        base = home
-    label = (name or DEFAULT_NAME).strip()[:40] or DEFAULT_NAME
-    token = encode_cfg({"b": base, "n": label})
-    manifest = f"{base}/c/{token}/manifest.json"
-    install = "stremio://" + urllib.parse.quote(manifest, safe="")
-    esc = html.escape
+# ------------------------------------------------------------ download request
 
+_hits: dict[str, list[float]] = {}
+HIT_LIMIT = 6
+HIT_WINDOW = 60.0
+
+
+def _allowed(ip: str, limit: int = HIT_LIMIT) -> bool:
+    now = time.time()
+    if len(_hits) > 2000:
+        for key in [k for k, v in _hits.items() if not v or now - v[-1] > HIT_WINDOW * 10]:
+            _hits.pop(key, None)
+    hits = [t for t in _hits.get(ip, []) if now - t < HIT_WINDOW]
+    if len(hits) >= limit:
+        _hits[ip] = hits
+        return False
+    hits.append(now)
+    _hits[ip] = hits
+    return True
+
+
+async def aria2_rpc(method: str, params: list | None = None):
+    secret = aria2_secret()
+    if not secret:
+        return {"error": "aria2 is not configured"}
+    try:
+        res = await _client.post(
+            ARIA2_RPC,
+            json={"jsonrpc": "2.0", "id": 1, "method": method,
+                  "params": [f"token:{secret}"] + (params or [])},
+            timeout=6.0,
+        )
+        body = res.json()
+    except Exception as exc:
+        return {"error": str(exc)}
+    return body.get("error") or body.get("result")
+
+
+def _magnet_from_stream(stream: dict) -> str:
+    url = str(stream.get("url") or "")
+    if url.lower().startswith("magnet:"):
+        return url[:8192]
+    info_hash = str(stream.get("infoHash") or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{40}|[A-Za-z2-7]{32}", info_hash):
+        return ""
+    hints = stream.get("behaviorHints") or {}
+    name = str(hints.get("filename") or stream.get("name") or "download")
+    name = re.sub(r"[\x00-\x1f]", "", name)[:120]
+    trackers = list(TRACKERS)
+    for source in stream.get("sources") or []:
+        if isinstance(source, str) and source.startswith("tracker:") and len(source) < 300:
+            trackers.append(source[len("tracker:"):])
+    query = f"xt=urn:btih:{info_hash}&dn={urllib.parse.quote(name)}"
+    for tracker in trackers[:12]:
+        query += f"&tr={urllib.parse.quote(tracker, safe='')}"
+    return "magnet:?" + query
+
+
+def _stream_score(stream: dict) -> tuple[int, int]:
+    text = f"{stream.get('name', '')} {stream.get('title', '')}".lower()
+    seeds_match = re.search(r"(?:seeders?|👤)\s*[:·]?\s*(\d+)", text)
+    seeds = int(seeds_match.group(1)) if seeds_match else 0
+    quality = 1
+    if "1080p" in text:
+        quality = 4
+    elif "2160p" in text or "4k" in text:
+        quality = 3
+    elif "720p" in text:
+        quality = 2
+    # prefer a healthy torrent with real seeds, then the sharper copy
+    return seeds, quality
+
+
+async def resolve_download(payload: dict) -> tuple[str, str]:
+    """Ask the configured resolver for a torrent and return (magnet, label)."""
+    imdb = _safe_imdb(payload.get("i"))
+    if not imdb:
+        return "", ""
+    if not re.match(r"^https?://", RESOLVER):
+        return "", ""
+    data = await get_json(f"{RESOLVER}/stream/movie/{imdb}.json", tries=2)
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if not isinstance(streams, list):
+        return "", ""
+    candidates = []
+    for stream in streams[:40]:
+        if not isinstance(stream, dict):
+            continue
+        magnet = _magnet_from_stream(stream)
+        if not magnet:
+            continue
+        label = _safe_text(stream.get("title") or stream.get("name") or "Shelf download", 160)
+        candidates.append((_stream_score(stream), magnet, label))
+    if not candidates:
+        return "", ""
+    candidates.sort(key=lambda row: row[0], reverse=True)
+    _, magnet, label = candidates[0]
+    return magnet, label
+
+
+def _page(title: str, body: str, script: str = "") -> Response:
+    esc = lambda s: html.escape(str(s), quote=True)
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{esc(label)} · configure</title>
+<title>{esc(title)} · Shelf</title>
 <style>
-  :root{{--bg:#0c0c0d;--surface:#121214;--line:rgba(255,255,255,.08);--text:#ededef;--muted:#8b8d95;--amber:#e8a33d}}
+  :root{{--bg:#0b0b0c;--panel:#141416;--line:rgba(255,255,255,.1);--text:#f5f5f7;--muted:#b7b9c1;--amber:#f0a83c;--ok:#8ccfa2;--bad:#f39a9a}}
   *{{box-sizing:border-box}}
   body{{margin:0;min-height:100dvh;background:var(--bg);color:var(--text);
+       font:16px/1.5 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;
+       display:flex;align-items:center;justify-content:center;padding:28px}}
+  main{{width:100%;max-width:600px;padding:26px;background:var(--panel);
+        border:1px solid var(--line);border-radius:18px}}
+  h1{{font-size:22px;font-weight:600;margin:0 0 6px;line-height:1.3}}
+  p{{margin:0 0 14px;color:var(--muted);font-size:14px}}
+  .bar{{height:12px;background:rgba(255,255,255,.08);border-radius:6px;overflow:hidden;margin:14px 0}}
+  .bar i{{display:block;height:100%;width:0;background:var(--amber);transition:width .5s linear}}
+  .meta{{font-size:14px;color:var(--text);font-variant-numeric:tabular-nums}}
+  a{{display:inline-flex;align-items:center;justify-content:center;height:46px;padding:0 18px;
+     margin-top:12px;border-radius:12px;background:var(--amber);color:#191207;
+     font-weight:600;text-decoration:none}}
+  a.ghost{{background:transparent;color:var(--text);border:1px solid var(--line);margin-left:8px}}
+  .err{{color:var(--bad);font-weight:600}}
+  code{{display:block;padding:10px;border:1px solid var(--line);border-radius:10px;
+        overflow-wrap:anywhere;font-size:12px;color:var(--muted);margin-top:12px}}
+</style></head><body><main>{body}{script}</main></body></html>"""
+    return Response(
+        content=page,
+        media_type="text/html",
+        headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
+    )
+
+
+@app.get("/request/{req_tok}")
+async def request_download(req_tok: str, request: Request):
+    payload = verify_request(req_tok, max_age=3600)
+    if not payload or payload.get("k") != "movie":
+        raise HTTPException(400, "This download link is invalid or has expired")
+    ip = request.client.host if request.client else ""
+    if not _allowed(ip):
+        raise HTTPException(429, "Too many download requests, try again later")
+    title = _safe_text(payload.get("n"), 120) or "Untitled"
+    year = _safe_year(payload.get("y"))
+    esc = lambda s: html.escape(str(s), quote=True)
+
+    magnet, label = await resolve_download(payload)
+    if not magnet:
+        # fall back to a signed magnet only if the addon caller passed one (never exposed)
+        return _page(title, f"""<h1>{esc(title)}</h1>
+          <p class="err">No download source was found for this title right now.</p>
+          <p>Check the resolver connection or try again from Stremio in a moment.</p>
+          <a class="ghost" href="/configure">Settings</a>""")
+
+    result = await aria2_rpc("aria2.addUri", [[magnet], {"pause": "false"}])
+    if not isinstance(result, str) or not re.fullmatch(r"[0-9a-fA-F]{16}", result):
+        detail = result.get("message") if isinstance(result, dict) else "aria2 did not accept the link"
+        return _page(title, f"""<h1>{esc(title)}</h1>
+          <p class="err">The download could not be started.</p>
+          <p>{esc(detail)}</p>
+          <a class="ghost" href="/configure">Settings</a>""")
+
+    gid = result
+    script = f"""<script>
+const gid={json.dumps(gid)};
+const bar=document.getElementById("fill"), meta=document.getElementById("meta"), state=document.getElementById("state");
+let notified=false;
+async function tick(){{
+  try{{
+    const r=await fetch("/progress/"+gid+".json",{{cache:"no-store"}});
+    if(!r.ok) return;
+    const d=await r.json();
+    const pct=Math.max(0,Math.min(100,Number(d.percent)||0));
+    bar.style.width=pct+"%";
+    meta.textContent=(d.name||"Downloading")+" · "+pct.toFixed(1)+"%";
+    if(d.speed) meta.textContent+=" · "+(d.speed/1048576).toFixed(1)+" MB/s";
+    if(d.bucket==="done"){{
+      state.textContent="Download complete";
+      state.style.color="var(--ok)";
+      if(!notified && "Notification" in window){{
+        notified=true;
+        if(Notification.permission==="granted") new Notification("Shelf download complete",{{body:d.name||"Download finished"}});
+      }}
+    }} else if(d.bucket==="failed"){{
+      state.textContent=d.error||"Download failed";
+      state.style.color="var(--bad)";
+    }}
+  }}catch(e){{}}
+}}
+if("Notification" in window && Notification.permission==="default") Notification.requestPermission().catch(()=>{{}});
+tick(); setInterval(tick,1000);
+</script>"""
+    body = f"""<h1>Download started</h1>
+      <p>{esc(title)}{f' ({esc(year)})' if year else ''} is being fetched into Shelf.</p>
+      <div class="bar"><i id="fill"></i></div>
+      <p class="meta" id="meta">{esc(label)}</p>
+      <p id="state">Starting…</p>
+      <p>You can close this tab. Shelf shows the same progress on the Downloads page.</p>
+      <a href="/configure">Addon settings</a>"""
+    return _page(title, body, script)
+
+
+@app.get("/progress/{gid}.json")
+async def progress(gid: str):
+    if not re.fullmatch(r"[0-9a-fA-F]{16}", gid):
+        raise HTTPException(404, "Unknown download")
+    status = await aria2_rpc(
+        "aria2.tellStatus",
+        [gid, ["gid", "status", "totalLength", "completedLength", "downloadSpeed", "errorMessage", "files", "bittorrent"]],
+    )
+    if not isinstance(status, dict):
+        raise HTTPException(404, "Unknown download")
+    total = int(status.get("totalLength") or 0)
+    done = int(status.get("completedLength") or 0)
+    name = ""
+    torrent = status.get("bittorrent") or {}
+    if isinstance(torrent, dict):
+        name = (torrent.get("info") or {}).get("name") or ""
+    if not name:
+        files = status.get("files") or []
+        if files and isinstance(files[0], dict):
+            name = os.path.basename(files[0].get("path") or "")
+    bucket = {"active": "active", "waiting": "queued", "paused": "paused",
+              "complete": "done", "error": "failed", "removed": "failed"}.get(status.get("status"), "queued")
+    return JSONResponse({
+        "gid": gid,
+        "name": name[:200],
+        "bucket": bucket,
+        "status": _safe_text(status.get("status"), 20),
+        "total": total,
+        "done": done,
+        "percent": round(done * 100 / total, 1) if total else 0.0,
+        "speed": int(status.get("downloadSpeed") or 0),
+        "error": _safe_text(status.get("errorMessage"), 200),
+    })
+
+
+# ------------------------------------------------------------------- updates
+
+UPDATE_CACHE = {"at": 0.0, "data": None}
+
+
+def _ver(raw) -> tuple[int, ...]:
+    parts = [int(n) for n in re.findall(r"\d+", str(raw or ""))[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+async def update_check(force: bool = False) -> dict:
+    now = time.time()
+    if not force and UPDATE_CACHE["data"] is not None and now - UPDATE_CACHE["at"] < 600:
+        return dict(UPDATE_CACHE["data"])
+    result = {
+        "current": APP_VERSION,
+        "latest": None,
+        "available": False,
+        "url": f"https://github.com/{GITHUB_REPO}",
+        "checkedAt": now,
+    }
+    try:
+        res = await _client.get(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "shelf-addon"},
+            timeout=5.0,
+        )
+        if res.status_code == 200:
+            body = res.json() or {}
+            latest = str(body.get("tag_name") or "").lstrip("v")
+            result["latest"] = latest or None
+            result["url"] = body.get("html_url") or result["url"]
+            result["available"] = bool(latest) and _ver(latest) > _ver(APP_VERSION)
+    except Exception:
+        result["error"] = "Could not reach GitHub"
+    UPDATE_CACHE.update(at=now, data=result)
+    return dict(result)
+
+
+@app.get("/update/check")
+async def update_check_route(force: bool = False):
+    return JSONResponse(await update_check(force))
+
+
+@app.post("/update/apply")
+async def update_apply_route(request: Request):
+    ip = request.client.host if request.client else ""
+    if not _allowed("update:" + ip, limit=2):
+        raise HTTPException(429, "Try again in a minute")
+    repo = os.environ.get("SHELF_REPO_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        return JSONResponse({"ok": False, "error": "Not a git checkout"}, status_code=400)
+    git = ["git", "-C", repo]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *git, "status", "--porcelain",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await proc.communicate()
+        if out.strip():
+            return JSONResponse({"ok": False, "error": "Local changes present; commit or stash first"}, status_code=409)
+        before = await asyncio.create_subprocess_exec(
+            *git, "rev-parse", "HEAD", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        old, _ = await before.communicate()
+        pull = await asyncio.create_subprocess_exec(
+            *git, "pull", "--ff-only", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+        output, _ = await pull.communicate()
+        if pull.returncode != 0:
+            return JSONResponse({"ok": False, "error": (output or b"").decode("utf-8", "replace")[-300:]}, status_code=400)
+        after = await asyncio.create_subprocess_exec(
+            *git, "rev-parse", "HEAD", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        new, _ = await after.communicate()
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    updated = old != new
+    UPDATE_CACHE["data"] = None
+    if updated and os.environ.get("SHELF_RESTART_ON_UPDATE", "1") != "0":
+        async def restart():
+            await asyncio.sleep(1.2)
+            os._exit(0)
+
+        asyncio.create_task(restart())
+    return JSONResponse({"ok": True, "updated": updated, "restarting": updated})
+
+
+# ---------------------------------------------------------------- configure
+
+
+def _clean_base(raw: str, fallback: str) -> str:
+    base = (raw or fallback).strip().rstrip("/")
+    if "/c/" in base:
+        base = base.split("/c/")[0]
+    if len(base) > 200 or not re.match(r"^https?://[^/\s]+$", base) or "@" in base:
+        return fallback
+    return base
+
+
+@app.get("/configure")
+async def configure(
+    request: Request,
+    server: str = "",
+    name: str = "",
+    player: str = "",
+    auto: str = "1",
+):
+    host = request.headers.get("host") or "127.0.0.1:7020"
+    scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+    if scheme not in ("http", "https"):
+        scheme = "http"
+    home = f"{scheme}://{host}"
+    base = _clean_base(server, home)
+    label = re.sub(r"[\x00-\x1f]", "", (name or DEFAULT_NAME).strip())[:40] or DEFAULT_NAME
+    player = "inbuilt" if player == "inbuilt" else "vlc"
+    auto = "0" if str(auto) in ("0", "false", "off") else "1"
+    token = encode_cfg({"b": base, "n": label, "p": player, "u": auto == "1"})
+    manifest = f"{base}/c/{token}/manifest.json"
+    install = "stremio://" + urllib.parse.quote(manifest, safe="")
+    esc = lambda s: html.escape(str(s), quote=True)
+    style = """
+  :root{--bg:#0b0b0c;--surface:#141416;--line:rgba(255,255,255,.1);--text:#f5f5f7;--muted:#b7b9c1;--amber:#f0a83c;--ok:#8ccfa2;--bad:#f39a9a}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100dvh;background:var(--bg);color:var(--text);
        font:15px/1.5 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;
-       display:flex;align-items:center;justify-content:center;padding:32px}}
-  main{{width:100%;max-width:560px}}
-  h1{{font-size:18px;font-weight:500;margin:0 0 4px}}
-  p.lead{{color:var(--muted);margin:0 0 24px;font-size:13px}}
-  form{{display:grid;gap:12px;padding:20px;background:var(--surface);
-        border:1px solid var(--line);border-radius:14px}}
-  label{{display:grid;gap:6px;font-size:12px;color:var(--muted)}}
-  input{{height:38px;padding:0 10px;border-radius:8px;border:1px solid var(--line);
-         background:#0c0c0d;color:var(--text);font:inherit;font-size:14px}}
-  input:focus{{outline:2px solid var(--amber);outline-offset:1px}}
-  button{{height:38px;border:0;border-radius:8px;background:var(--amber);color:#16130c;
-          font:inherit;font-weight:500;cursor:pointer}}
-  .out{{margin-top:20px;display:grid;gap:8px}}
-  .row{{display:grid;gap:4px}}
-  .row span{{font-size:11px;color:var(--muted)}}
-  code{{display:block;padding:10px;border:1px solid var(--line);border-radius:8px;
-        background:var(--surface);font:12px/1.4 ui-monospace,monospace;word-break:break-all}}
-  a.install{{display:inline-flex;align-items:center;justify-content:center;height:38px;
-             margin-top:6px;border-radius:8px;background:#202124;border:1px solid var(--line);
-             color:var(--text);text-decoration:none;font-size:13px}}
-  footer{{margin-top:18px;font-size:12px;color:var(--muted)}}
-</style></head>
+       display:flex;align-items:center;justify-content:center;padding:28px}
+  main{width:100%;max-width:620px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+  h1{font-size:22px;font-weight:600;margin:0}
+  .pill{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);
+        padding:6px 12px;border:1px solid var(--line);border-radius:999px;white-space:nowrap}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--muted)}
+  .pill[data-state="ok"] .dot{background:var(--ok)}
+  .pill[data-state="bad"] .dot{background:var(--bad)}
+  form{display:grid;gap:14px;padding:22px;background:var(--surface);border:1px solid var(--line);border-radius:16px}
+  label{display:grid;gap:6px;font-size:13px;color:var(--muted)}
+  input[type=text]{height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--line);
+         background:#0c0c0d;color:var(--text);font:inherit;font-size:15px}
+  input[type=text]:focus{outline:2px solid var(--amber);outline-offset:1px}
+  select{height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--line);
+         background:#0c0c0d;color:var(--text);font:inherit;font-size:15px}
+  .check{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:14px;color:var(--text)}
+  .check small{display:block;color:var(--muted);font-size:12px}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  button{height:44px;border:0;border-radius:10px;background:var(--amber);color:#191207;
+         font:inherit;font-weight:600;cursor:pointer}
+  button.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+  button:disabled{opacity:.55;cursor:default}
+  .out{margin-top:18px;display:grid;gap:10px;padding:20px;background:var(--surface);
+       border:1px solid var(--line);border-radius:16px}
+  .row{display:grid;gap:4px}
+  .row span{font-size:12px;color:var(--muted)}
+  code{display:block;padding:10px;border:1px solid var(--line);border-radius:10px;
+       background:#0c0c0d;font:12px/1.45 ui-monospace,monospace;word-break:break-all}
+  a.install{display:inline-flex;align-items:center;justify-content:center;height:44px;
+            border-radius:10px;background:var(--amber);color:#191207;text-decoration:none;
+            font-weight:600;font-size:14px}
+  .tools{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+  .tools button{flex:1;min-width:150px}
+  .status{margin:10px 0 0;font-size:13px;color:var(--muted);min-height:18px}
+  .status[data-tone="ok"]{color:var(--ok)}
+  .status[data-tone="bad"]{color:var(--bad)}
+  @media(max-width:560px){.row2{grid-template-columns:1fr}}
+"""
+    script = """
+<script>
+const base = document.getElementById("server").value.replace(/[/]+$/, "");
+const pill = document.getElementById("pill");
+const pillText = document.getElementById("pill-text");
+const statusEl = document.getElementById("status");
+function say(text, tone){ statusEl.textContent = text || ""; statusEl.dataset.tone = tone || ""; }
+async function checkStatus(){
+  pill.dataset.state = "wait";
+  pillText.textContent = "Checking…";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const res = await fetch(base + "/health", {signal: ctrl.signal, cache: "no-store"});
+    clearTimeout(timer);
+    if (!res.ok) throw new Error("bad status");
+    const data = await res.json();
+    if (!data || data.ok !== true) throw new Error("bad body");
+    pill.dataset.state = "ok";
+    pillText.textContent = "Connected · " + (data.movies||0) + " movies · " + (data.series||0) + " series";
+  } catch (err) {
+    clearTimeout(timer);
+    pill.dataset.state = "bad";
+    pillText.textContent = "Not connected";
+  }
+}
+document.getElementById("addon-form").addEventListener("submit", () => {
+  const auto = document.getElementById("auto").checked ? "1" : "0";
+  document.getElementById("auto-field").value = auto;
+});
+document.getElementById("check").addEventListener("click", () => { checkStatus(); say(""); });
+document.getElementById("update-check").addEventListener("click", async () => {
+  say("Checking GitHub…");
+  try {
+    const res = await fetch("/update/check?force=true", {cache: "no-store"});
+    const data = await res.json();
+    if (data.error) { say(data.error, "bad"); return; }
+    if (data.available) {
+      say("Update available: " + data.latest + " (current " + data.current + ")", "ok");
+      document.getElementById("update-apply").hidden = false;
+    } else {
+      say("You are on the latest version (" + data.current + ")", "ok");
+      document.getElementById("update-apply").hidden = true;
+    }
+  } catch (err) { say("Could not check for updates", "bad"); }
+});
+document.getElementById("update-apply").addEventListener("click", async () => {
+  const btn = document.getElementById("update-apply");
+  btn.disabled = true;
+  say("Updating…");
+  try {
+    const res = await fetch("/update/apply", {method: "POST"});
+    const data = await res.json();
+    if (!data.ok) { say(data.error || "Update failed", "bad"); btn.disabled = false; return; }
+    say(data.updated ? "Updated. Restarting the addon…" : "Already up to date.", "ok");
+    setTimeout(checkStatus, 2500);
+  } catch (err) { say("Update request failed", "bad"); btn.disabled = false; }
+});
+checkStatus();
+</script>"""
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(label)} · Shelf addon settings</title>
+<style>{style}</style></head>
 <body><main>
-  <h1>{esc(label)}</h1>
-  <p class="lead">Point this addon at your server, then install it in Stremio.</p>
-  <form method="get" action="/configure">
+  <header>
+    <h1>{esc(label)} settings</h1>
+    <span class="pill" id="pill" data-state="wait" role="status" aria-live="polite">
+      <span class="dot" aria-hidden="true"></span><span id="pill-text">Checking…</span>
+    </span>
+  </header>
+  <form id="addon-form" method="get" action="/configure" autocomplete="off">
     <label>Server URL
-      <input name="server" value="{esc(base)}" spellcheck="false" autocomplete="off">
+      <input id="server" name="server" type="text" value="{esc(base)}" spellcheck="false"
+             autocapitalize="off" autocomplete="off" placeholder="https://shelf.example.com">
     </label>
     <label>Library name
-      <input name="name" value="{esc(label)}" maxlength="40" autocomplete="off">
+      <input name="name" type="text" value="{esc(label)}" maxlength="40" autocomplete="off">
     </label>
+    <div class="row2">
+      <label>Default player
+        <select name="player">
+          <option value="vlc"{' selected' if player == 'vlc' else ''}>VLC (external)</option>
+          <option value="inbuilt"{' selected' if player == 'inbuilt' else ''}>Inbuilt / Stremio player</option>
+        </select>
+      </label>
+      <span class="check">
+        <span>Auto update<small>Pull releases from GitHub</small></span>
+        <input id="auto" type="checkbox" value="1"{' checked' if auto == '1' else ''}>
+      </span>
+    </div>
+    <input id="auto-field" type="hidden" name="auto" value="{auto}">
     <button type="submit">Update links</button>
   </form>
   <div class="out">
-    <div class="row"><span>Manifest URL</span><code>{esc(manifest)}</code></div>
+    <div class="row"><span>Manifest URL</span><code id="manifest">{esc(manifest)}</code></div>
     <a class="install" href="{esc(install)}">Install in Stremio</a>
   </div>
-  <footer>Anyone on your network can use this URL. The server URL must be reachable from their device.</footer>
-</main></body></html>"""
-    return Response(content=page, media_type="text/html")
+  <div class="tools">
+    <button class="ghost" id="check" type="button">Test connection</button>
+    <button class="ghost" id="update-check" type="button">Check for updates</button>
+    <button class="ghost" id="update-apply" type="button" hidden>Update now</button>
+  </div>
+  <p class="status" id="status" role="status" aria-live="polite"></p>
+  <p class="status">Server URL is the address this device uses to reach Shelf, including NordVPN Meshnet IPs and domains. Settings live in the install link, so updating links gives you a new URL to install.</p>
+</main>{script}</body></html>"""
+    resp = Response(content=page, media_type="text/html", headers={"Cache-Control": "no-store"})
+    return resp
 
 
 @app.get("/")
 async def root(request: Request):
     return JSONResponse({
         "addon": cfg_name(request),
+        "version": APP_VERSION,
         "install": f"{base_url(request)}/manifest.json",
         "configure": f"{base_url(request)}/configure",
-        "library": ROOT,
     })
+
+
+async def auto_update_loop():
+    if os.environ.get("SHELF_AUTO_UPDATE", "1") == "0":
+        return
+    await asyncio.sleep(300)
+    while True:
+        try:
+            found = await update_check(force=False)
+            if found.get("available"):
+                repo = os.environ.get("SHELF_REPO_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                if os.path.isdir(os.path.join(repo, ".git")):
+                    status = await asyncio.create_subprocess_exec(
+                        "git", "-C", repo, "status", "--porcelain",
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    out, _ = await status.communicate()
+                    if not out.strip():
+                        pull = await asyncio.create_subprocess_exec(
+                            "git", "-C", repo, "pull", "--ff-only",
+                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        code = await pull.wait()
+                        if code == 0:
+                            await asyncio.sleep(1)
+                            os._exit(0)
+        except Exception:
+            pass
+        await asyncio.sleep(6 * 3600)
 
 
 @app.on_event("startup")
 async def watchdog_start():
     removed = await asyncio.to_thread(prune_cache, CACHE, CACHE_MAX_AGE, CACHE_MAX_FILES)
     print(f"shelf-stremio: poster cache pruned, {removed} removed", flush=True)
+    asyncio.create_task(auto_update_loop())
 
     async def watchdog():
         tick = max(5, min(60, IDLE_SECONDS // 2))

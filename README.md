@@ -40,7 +40,12 @@ costs nothing between visits.
 | **Retry failed transfers** | One button re-adds the original link on either engine |
 | **Free-space guard** | Remaining disk shown quietly, amber when it runs low |
 | **Installable** | Web manifest and icons, so it adds to a phone home screen |
-| **Theater** | Poster rails, Stremio-style details with synopsis, cast, trailer and TMDB/IMDb/RT ratings |
+| **Library** | Movies and Shows grids, auto-grouped show folders with seasons and episodes, TMDB/IMDb/RT metadata |
+| **TV first** | Left sidebar, card grid, top search using the TV keyboard/voice, D-pad focus navigation |
+| **Profiles & tracking** | Netflix-style profile picker with fun generated avatars, Continue Watching, My List and watched state |
+| **VLC or inbuilt** | Play hands the raw stream to VLC (desktop `vlc://`, Android/TV intent, `.m3u` fallback) or the inbuilt player |
+| **Settings** | Server URL, default player, auto-update from GitHub, download limits, notifications |
+| **HTTPS** | Optional Caddy setup with automatic Let's Encrypt certificates; clients trust it with no certificate install |
 | **Costs nothing idle** | systemd socket activation; the process exits after 15 idle minutes |
 | **Optional Samba** | A read-only share of the download folder, firewall opened when needed |
 | **Optional addon** | The same library as a Stremio catalogue on port 7020 |
@@ -103,15 +108,30 @@ sudo ./shelf.sh --with-stremio --dir /srv/media --name Media --write --no-firewa
 Linux with systemd, Python 3.11+, aria2, and about 150 MB of disk for the venv.
 Tested on Raspberry Pi OS 12 (aarch64) and Arch (x86-64).
 
-## Theater
+## Library & profiles
 
-`/theater` is a second surface over the same files: poster rails from the
-download folder, a detail view, and a browser player with seek, volume, speed,
-audio-track and subtitle switching, aspect ratios, fullscreen and PiP.
+`/theater` is the main surface over the same files:
 
-- Everything is copy-only. Files the browser can open are served directly with
-  byte ranges; MKV is remuxed to HLS with `ffmpeg -c copy` at 1.2× realtime, no
-  transcode, so the bitrate and resolution are untouched.
+- **Movies** and **Shows** are the only two library categories. Shows live in
+  their own folders; episodes (`S01E02`, `1x02`, `Season 1` subfolders) are
+  detected automatically and grouped into seasons.
+- On first open, create a profile with a name and one of eight generated
+  avatars. Every profile has its own **Continue Watching** progress, **My List**
+  and watched state. Switch profiles from the bottom of the sidebar.
+- The top search box is a native input, so Android TV / Google TV keyboards
+  handle typing and voice search; no custom on-screen keyboard is drawn.
+- Arrow keys move focus between sidebar items, cards, episodes and controls for
+  TV remotes.
+
+- **Default player is VLC.** Pressing Play opens `vlc://<stream>` (or an Android
+  `intent://` URL for VLC on TV), with a `.m3u` playlist fallback and a one-click
+  "Play in browser" option. Change the default to the inbuilt player in
+  Settings.
+- Everything is copy-only. Files are served directly with byte ranges; MKV is
+  remuxed to HLS with `ffmpeg -c copy` at 1.2× realtime, no transcode, so the
+  bitrate and resolution are untouched. The inbuilt player saves your position
+  every five seconds and on pause/close so Continue Watching resumes exactly
+  where you stopped.
 - Seeking an HLS item restarts the copy at the target second and offsets the
   timeline, which is why it is instant instead of waiting for a full remux.
 - HEVC/H.265 needs a decoder the browser may not have (Chromium on Linux does
@@ -119,6 +139,49 @@ audio-track and subtitle switching, aspect ratios, fullscreen and PiP.
   mpv instead of buffering forever. H.264 plays in the page, including 4K.
 - Metadata comes from TMDB when a key is configured; otherwise generated SVG
   posters keep the rails readable.
+
+## HTTPS with Let's Encrypt
+
+```bash
+sudo ./shelf.sh --with-stremio --domain shelf.example.com --email you@example.com
+```
+
+`--domain` installs Caddy, writes `/etc/caddy/shelf.caddy` and reverse-proxies
+Shelf on `https://shelf.example.com` and the addon on
+`https://addon.shelf.example.com`. Caddy obtains and renews Let's Encrypt
+certificates automatically, so phones, TVs and Stremio clients trust the
+connection with no certificate install. Point DNS for both names at the host and
+allow TCP 80 and 443. Without a public domain, keep HTTP on the LAN or over
+NordVPN Meshnet and set the reachable IP/hostname in Settings or the addon's
+`/configure` page.
+
+## Security
+
+- Optional `SHELF_TOKEN` gates every page and API call behind a cookie or
+  `X-Shelf-Token` header (media URLs accept `?token=` for VLC). Cookies are
+  `HttpOnly`, `SameSite=Lax` and `Secure` behind HTTPS.
+- Strict CSP, `nosniff`, frame denial, referrer policy and HSTS behind HTTPS on
+  every response; cross-origin state-changing requests are rejected.
+- Downloads accept only `magnet:`, `http://` and `https://` links; delete and
+  path lookups stay inside the configured download folder; symlink escapes are
+  hidden.
+- The artwork proxy only fetches `https://image.tmdb.org` and
+  `https://images.metahub.space` with redirects disabled, and caches images on
+  disk. Thumbnail frames are generated with argument-safe `ffmpeg` calls.
+- Stremio download-request links are HMAC-signed and time-limited; the addon
+  resolves and adds only validated magnet URIs. HTML pages escape all dynamic
+  values and set CSP / frame / MIME-sniffing headers. Addon POST actions check
+  the request origin and are rate limited.
+- Config, profile and probe cache files are written atomically with `0600`.
+- Updates fast-forward only a clean git checkout (`git pull --ff-only`); set
+  `SHELF_AUTO_UPDATE=0` or turn off Auto update in Settings to disable.
+
+## Updates
+
+Settings → Updates shows the installed version, checks GitHub releases and can
+apply an update. Auto update is on by default: the service checks periodically
+and fast-forwards a clean checkout, then exits so systemd restarts the new code
+on the next request. `sudo ./shelf.sh --update` does the same from a shell.
 
 ## Screenshots
 
@@ -128,6 +191,20 @@ audio-track and subtitle switching, aspect ratios, fullscreen and PiP.
 
 Generated by `tools/screenshots.py`, which answers `/api/*` with invented demo
 data, so a real library never appears in the repository.
+
+## Performance
+
+- Library responses are cached until files change; ffprobe output is cached in
+  memory and on disk; metadata lookups run once per title and are persisted.
+- TMDB/Cinemeta artwork is proxied and disk-cached; cards without artwork get a
+  cached 480px video frame; files are streamed in 1 MiB chunks with range, ETag
+  and cache headers.
+- JSON payloads are gzip-compressed, static assets are long-cached, HLS stays
+  copy-only and existing sessions are reused with a longer idle TTL. Raise
+  `SHELF_MAX_SESSIONS` (default 3) if you need more simultaneous inbuilt HLS
+  players; VLC/Stremio direct streams have no session cap.
+- `shelf.sh` tunes aria2 for throughput: 64M disk cache, 16 connections/split,
+  more BitTorrent peers and no seeding.
 
 ## Architecture
 
@@ -204,6 +281,25 @@ The value is never printed by `shelf.sh`, and `.env` is git-ignored.
 finished entry and deletes leftovers only when the entry had failed.
 
 ## Stremio addon
+
+Open the addon's `/configure` page (or Stremio's configure button) to set:
+
+- **Server URL** — the address clients use, including a NordVPN Meshnet IP or
+  HTTPS domain, so a changed IP only needs updating once here.
+- **Connection status** — live "Connected · N movies · M series" or "Not
+  connected" pill with a Test connection button.
+- **Default player** — VLC or inbuilt; controls whether the VLC stream or the
+  direct stream is listed first.
+- **Auto update** and **Check for updates / Update now** — pulls GitHub releases.
+
+Searching the Shelf catalog now also returns movies from Cinemeta that are not
+in the shelf yet, marked "Start download". Opening one shows a **Start download**
+stream card; clicking it opens a signed download request page that resolves a
+source via `SHELF_RESOLVER` (default Torrentio), adds it to aria2 and shows live
+progress with a completion notification. Downloads hidden while in flight appear
+in the catalog as soon as they finish. Set `SHELF_RESOLVER` to point at another
+resolver or leave the default.
+
 
 `stremio-addon/` turns the library into a Stremio catalogue. Install it with the
 guided setup or `sudo ./shelf.sh --with-stremio`. Add

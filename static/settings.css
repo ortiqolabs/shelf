@@ -1,33 +1,28 @@
-/* Settings page: same glass and type scale as the queue, nothing new invented. */
+/* Settings: panels inside the shared shell. */
 
-.page-title {
-  margin: 0 0 6px;
-  font-family: var(--display);
-  font-size: 28px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
+.settings-wrap {
+  max-width: 860px;
+  margin: 0 auto;
+  padding-bottom: 64px;
 }
 
 .page-sub {
-  margin: 0 0 28px;
+  margin: 0 0 20px;
   font-size: 15px;
   color: var(--muted);
 }
 
-.back {
-  display: inline-flex;
-  align-items: center;
-  height: 44px;
-  padding: 0 18px;
-  text-decoration: none;
+#settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
 }
 
 .panel {
   display: flex;
   flex-direction: column;
-  gap: 26px;
-  max-width: 620px;
-  padding: 28px;
+  gap: 18px;
+  padding: 26px;
   border: 1px solid var(--glass-line);
   border-radius: var(--r-panel);
   background: var(--glass);
@@ -35,21 +30,37 @@
   box-shadow: var(--glass-inset);
 }
 
+.panel-title {
+  margin: 0;
+  font-family: var(--display);
+  font-size: 19px;
+  font-weight: 500;
+}
+
 .field {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
-.field label {
+.field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+}
+
+.field label,
+.choice-group legend {
   font-size: 15px;
   font-weight: 500;
   color: var(--text);
 }
 
-.field .help {
+.field .help,
+.panel > .help {
   margin: 0;
   font-size: 13px;
+  line-height: 1.5;
   color: var(--muted);
 }
 
@@ -66,9 +77,61 @@
 }
 
 .field input:hover { border-color: var(--line-strong); }
-.field input:focus { outline: none; border-color: var(--amber); }
-
+.field input:focus { outline: none; border-color: var(--amber); box-shadow: 0 0 0 3px rgba(240, 168, 60, 0.18); }
 .field input[aria-invalid="true"] { border-color: var(--bad); }
+
+.choice-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.choice-group legend { padding: 0; margin-bottom: 4px; }
+
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(20, 20, 24, 0.55);
+  cursor: pointer;
+}
+
+.choice:has(input:checked) { border-color: var(--amber); background: var(--amber-soft); }
+.choice:focus-within { outline: 2px solid var(--amber); outline-offset: 2px; }
+.choice input { margin-top: 4px; accent-color: var(--amber); width: 18px; height: 18px; }
+.choice-body { display: flex; flex-direction: column; gap: 3px; }
+.choice-body strong { font-size: 15px; font-weight: 500; }
+.choice-body small { font-size: 13px; color: var(--muted); line-height: 1.45; }
+
+.update-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.version { font-size: 15px; font-weight: 500; }
+.update-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.update-actions .ghost { display: inline-flex; align-items: center; text-decoration: none; }
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 14px;
+  color: var(--text);
+  cursor: pointer;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.switch input { accent-color: var(--amber); width: 18px; height: 18px; }
 
 .config-path {
   margin: 0;
@@ -83,9 +146,7 @@
   align-items: center;
   gap: 10px;
   padding-top: 4px;
-  border-top: 1px solid var(--line);
 }
-
 .actions .ghost { display: inline-flex; align-items: center; text-decoration: none; }
 
 .status {
@@ -94,13 +155,12 @@
   font-size: 14px;
   color: var(--muted);
 }
-
 .status[data-tone="ok"] { color: var(--ok); font-weight: 500; }
 .status[data-tone="error"] { color: var(--bad); font-weight: 500; }
 
 @media (max-width: 640px) {
-  .page-title { font-size: 24px; }
-  .panel { padding: 20px 16px; gap: 22px; }
+  .panel { padding: 20px 16px; gap: 16px; }
+  .field-row { grid-template-columns: 1fr; }
   .actions { flex-direction: column-reverse; align-items: stretch; }
   .actions .primary, .actions .ghost { width: 100%; justify-content: center; }
 }

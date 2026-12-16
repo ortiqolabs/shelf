@@ -15,7 +15,7 @@ set -Eeuo pipefail
 
 APP="shelf"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-VERSION="1.1.0"
+VERSION="2.0.0"
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RUN_USER="${SUDO_USER:-$(id -un)}"
 RUN_HOME="$(getent passwd "$RUN_USER" | cut -d: -f6)"
@@ -36,6 +36,9 @@ YES="no"
 CONFIGURED="no"
 DRY_RUN="no"
 ACTION="setup"
+DOMAIN=""
+ACME_EMAIL=""
+DO_HTTPS="auto"
 
 # ---------------------------------------------------------------- output
 
@@ -106,6 +109,9 @@ Options for --setup and --update
   --no-samba          skip Samba setup
   --no-firewall       skip firewall rules
   --port PORT         page port (default: 5000)
+  --domain DOMAIN     public domain for automatic HTTPS (Let's Encrypt via Caddy)
+  --email EMAIL       Let's Encrypt account email (optional)
+  --no-https          skip the Caddy HTTPS setup
   --idle SECONDS      sleep after this much idle time (default: 900)
   --user USER         system user that runs the services (default: sudo caller)
   --dry-run           print what would happen, change nothing
@@ -146,6 +152,9 @@ while [ $# -gt 0 ]; do
     --share)        SHARE_PATH="${2:?--share needs a path}"; shift; CONFIGURED="yes" ;;
     --name)         SHARE_NAME="${2:?--name needs a value}"; shift; CONFIGURED="yes" ;;
     --port)         PORT="${2:?--port needs a number}"; shift; CONFIGURED="yes" ;;
+    --domain)       DOMAIN="${2:?--domain needs a hostname}"; shift; CONFIGURED="yes" ;;
+    --email)        ACME_EMAIL="${2:?--email needs an address}"; shift; CONFIGURED="yes" ;;
+    --no-https)     DO_HTTPS="no"; CONFIGURED="yes" ;;
     --idle)         IDLE_SECONDS="${2:?--idle needs seconds}"; shift; CONFIGURED="yes" ;;
     --user)         RUN_USER="${2:?--user needs a name}"; shift; CONFIGURED="yes" ;;
     --write)        SHARE_WRITE="yes"; CONFIGURED="yes" ;;
@@ -199,6 +208,10 @@ guided_setup() {
   PORT="$(ask "Page port" "$PORT")"
 
   local share addon firewall
+  DOMAIN="$(ask "HTTPS domain (blank for HTTP only)" "$DOMAIN")"
+  if [ -n "$DOMAIN" ]; then
+    ACME_EMAIL="$(ask "Let's Encrypt email (optional)" "$ACME_EMAIL")"
+  fi
   share="$(ask "Share the download folder over Samba (y/n)" "y")"
   case "$share" in n|N|no|NO) DO_SAMBA="no" ;; esac
 
@@ -213,8 +226,11 @@ guided_setup() {
   firewall="$(ask "Open firewall ports (y/n)" "y")"
   case "$firewall" in n|N|no|NO) DO_FIREWALL="no" ;; esac
 
-  printf '\n  folder %s\n  page   http://<host>:%s\n  samba  %s\n  addon  %s\n  firewall %s\n\n' \
-    "$DOWNLOAD_DIR" "$PORT" "$DO_SAMBA" "$WITH_STREMIO" "$DO_FIREWALL"
+  local page_url="http://<host>:$PORT"
+  [ -n "$DOMAIN" ] && page_url="https://$DOMAIN"
+  printf '\n  folder %s\n  page   %s\n  samba  %s\n  addon  %s\n  firewall %s\n\n' \
+    "$DOWNLOAD_DIR" "$page_url" \
+    "$DO_SAMBA" "$WITH_STREMIO" "$DO_FIREWALL"
   case "$(ask "Looks right (y/n)" "y")" in
     n|N|no|NO) die "stopped; nothing changed" ;;
   esac
@@ -247,6 +263,7 @@ package_for() {
     aria2c)      printf 'aria2' ;;
     python3)     printf 'python3' ;;
     smbd)        printf 'samba' ;;
+    caddy)       printf 'caddy' ;;
     *)           printf '%s' "$1" ;;
   esac
 }
@@ -300,17 +317,20 @@ rpc-allow-origin-all=false
 dir=$DOWNLOAD_DIR
 continue=true
 file-allocation=none
-disk-cache=16M
+disk-cache=64M
+remote-time=true
 max-concurrent-downloads=4
-max-connection-per-server=8
-split=8
-min-split-size=4M
+max-connection-per-server=16
+split=16
+min-split-size=1M
 max-overall-download-limit=0
 max-overall-upload-limit=1M
 
 bt-enable-lpd=true
-bt-max-peers=60
-bt-request-peer-speed-limit=200K
+bt-max-peers=100
+bt-request-peer-speed-limit=0
+bt-tracker-connect-timeout=10
+bt-tracker-timeout=10
 enable-dht=true
 enable-peer-exchange=true
 follow-torrent=true
@@ -515,6 +535,78 @@ UNIT
   run systemctl restart stremio-shelf.service
 }
 
+# ---------------------------------------------------------------- https
+
+install_https() {
+  if [ "$DO_HTTPS" = "no" ]; then
+    note "https skipped"
+    return 0
+  fi
+  if [ -z "$DOMAIN" ]; then
+    if [ -f /etc/caddy/shelf.caddy ]; then
+      note "keeping the existing Caddy HTTPS configuration"
+    else
+      note "https: pass --domain example.com to get automatic Let's Encrypt certificates"
+    fi
+    return 0
+  fi
+  case "$DOMAIN" in
+    *[!A-Za-z0-9.-]*|.*|*..*|*.) die "invalid domain: $DOMAIN" ;;
+  esac
+  log "https with caddy (automatic Let's Encrypt) for $DOMAIN"
+  require_commands caddy
+  {
+    printf '{\n'
+    [ -n "$ACME_EMAIL" ] && printf '    email %s\n' "$ACME_EMAIL"
+    printf '}\n\n%s {\n' "$DOMAIN"
+    printf '    encode zstd gzip\n'
+    printf '    reverse_proxy 127.0.0.1:%s\n' "$PORT"
+    printf '    header {\n        Strict-Transport-Security "max-age=31536000; includeSubDomains"\n        -Server\n    }\n}\n'
+    if [ "$WITH_STREMIO" = "yes" ]; then
+      printf '\naddon.%s {\n' "$DOMAIN"
+      printf '    encode zstd gzip\n'
+      printf '    reverse_proxy 127.0.0.1:%s\n' "$ADDON_PORT"
+      printf '    header {\n        Strict-Transport-Security "max-age=31536000; includeSubDomains"\n        -Server\n    }\n}\n'
+    fi
+  } | write_file /etc/caddy/shelf.caddy 644
+
+  if [ "$DRY_RUN" = "yes" ]; then
+    note "would import /etc/caddy/shelf.caddy into /etc/caddy/Caddyfile and reload caddy"
+  else
+    mkdir -p /etc/caddy
+    touch /etc/caddy/Caddyfile
+    if ! grep -qF 'import /etc/caddy/shelf.caddy' /etc/caddy/Caddyfile; then
+      printf '\nimport /etc/caddy/shelf.caddy\n' >>/etc/caddy/Caddyfile
+    fi
+    chown -R "$RUN_USER" "$RUN_HOME/.config/shelf" 2>/dev/null || true
+    python3 - "$RUN_HOME/.config/shelf/settings.json" "https://$DOMAIN" <<'SETTINGS_PY'
+import json, os, sys
+path, url = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+if not data.get("serverUrl"):
+    data["serverUrl"] = url
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        json.dump(data, fh, indent=2)
+SETTINGS_PY
+    chown "$RUN_USER" "$RUN_HOME/.config/shelf/settings.json" 2>/dev/null || true
+  fi
+
+  run caddy validate --config /etc/caddy/Caddyfile
+  run systemctl enable caddy
+  run systemctl restart caddy
+  local dns_names="$DOMAIN"
+  [ "$WITH_STREMIO" = "yes" ] && dns_names="$DOMAIN and addon.$DOMAIN"
+  note "point DNS for $dns_names at this host and allow ports 80 and 443"
+  note "Caddy obtains and renews certificates automatically; clients need no certificate install"
+}
+
 start_services() {
   log "starting aria2 and the page"
   run systemctl enable --now aria2.service
@@ -643,6 +735,9 @@ configure_firewall() {
     note "iptables rules present"
     local rules=("-p tcp --dport $PORT" "-p tcp --dport 139" "-p tcp --dport 445" "-p udp --dport 137" "-p udp --dport 138")
     [ "$WITH_STREMIO" = "yes" ] && rules+=("-p tcp --dport $ADDON_PORT")
+    if [ -n "$DOMAIN" ] && [ "$DO_HTTPS" != "no" ]; then
+      rules+=("-p tcp --dport 80" "-p tcp --dport 443")
+    fi
     for rule in "${rules[@]}"; do
       # shellcheck disable=SC2086
       if ! iptables -C INPUT $rule -j ACCEPT 2>/dev/null; then
@@ -688,6 +783,8 @@ do_setup() {
     [ -n "$STREMIO_KEY" ] && do_stremio_first
   fi
 
+  install_https
+
   [ "$DO_FIREWALL" = "yes" ] && configure_firewall || note "firewall skipped"
 
   start_services
@@ -726,9 +823,18 @@ do_update() {
 }
 
 do_status() {
-  local ip
+  local ip https_domain=""
   ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-  printf '\n%s%-12s%s %s\n' "$BOLD" "page" "$OFF" "http://${ip:-127.0.0.1}:$PORT"
+  if [ -n "$DOMAIN" ]; then
+    https_domain="$DOMAIN"
+  elif [ -f /etc/caddy/shelf.caddy ]; then
+    https_domain="$(awk '/^[A-Za-z0-9.-]+\.[A-Za-z]{2,} \{/ {print $1; exit}' /etc/caddy/shelf.caddy)"
+  fi
+  if [ -n "$https_domain" ]; then
+    printf '\n%s%-12s%s %s\n' "$BOLD" "page" "$OFF" "https://$https_domain"
+  else
+    printf '\n%s%-12s%s %s\n' "$BOLD" "page" "$OFF" "http://${ip:-127.0.0.1}:$PORT"
+  fi
   printf '%s%-12s%s %s\n' "$BOLD" "downloads" "$OFF" "$DOWNLOAD_DIR"
   printf '%s%-12s%s %s\n' "$BOLD" "aria2 rpc" "$OFF" "http://127.0.0.1:6800/jsonrpc"
   local share
@@ -738,7 +844,11 @@ do_status() {
     printf '%s%-12s%s %s\n' "$BOLD" "samba" "$OFF" "smb://${ip:-localhost}/$share"
   done
   if [ -f /etc/systemd/system/stremio-shelf.socket ]; then
-    printf '%s%-12s%s %s\n' "$BOLD" "addon" "$OFF" "http://${ip:-127.0.0.1}:$(grep -oE '[0-9]+$' /etc/systemd/system/stremio-shelf.socket | head -1)/manifest.json"
+    if [ -n "$https_domain" ]; then
+      printf '%s%-12s%s %s\n' "$BOLD" "addon" "$OFF" "https://addon.$https_domain/configure"
+    else
+      printf '%s%-12s%s %s\n' "$BOLD" "addon" "$OFF" "http://${ip:-127.0.0.1}:$(grep -oE '[0-9]+$' /etc/systemd/system/stremio-shelf.socket | head -1)/configure"
+    fi
   fi
   printf '%s%-12s%s' "$BOLD" "services" "$OFF"
   for unit in aria2.service "$APP.socket" "$APP.service"; do
@@ -754,6 +864,14 @@ do_uninstall() {
   run rm -f "/etc/systemd/system/$APP.socket" "/etc/systemd/system/$APP.service" \
     /etc/systemd/system/stremio-shelf.socket /etc/systemd/system/stremio-shelf.service
   run systemctl daemon-reload
+  if [ -f /etc/caddy/shelf.caddy ]; then
+    run rm -f /etc/caddy/shelf.caddy
+    if [ "$DRY_RUN" = "no" ] && [ -f /etc/caddy/Caddyfile ]; then
+      grep -vF 'import /etc/caddy/shelf.caddy' /etc/caddy/Caddyfile >/etc/caddy/Caddyfile.tmp || true
+      mv /etc/caddy/Caddyfile.tmp /etc/caddy/Caddyfile
+      systemctl reload caddy 2>/dev/null || true
+    fi
+  fi
   if [ -n "$SHARE_NAME" ]; then
     run rm -f "/etc/samba/shares.d/$SHARE_NAME.conf"
     if [ "$DRY_RUN" = "no" ] && [ -f /etc/samba/smb.conf ]; then

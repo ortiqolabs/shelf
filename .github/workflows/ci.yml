@@ -14,18 +14,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -e '.[dev]'
+      - run: pip install -e '.[dev]' pillow
       - run: pytest
       - name: Shell and addon checks
         run: |
           bash -n shelf.sh
           if [ -f deploy.sh ]; then bash -n deploy.sh; fi
-          pip install pillow
+          pytest stremio-addon/tests
           for test in test_partial test_poster test_meta test_ranges test_cache; do
-            file="stremio-addon/tests/$test.py"
-            if [ -f "$file" ]; then
-              python3 "$file"
-            else
-              echo "skip $file (not present)"
-            fi
+            python3 "stremio-addon/tests/$test.py"
           done

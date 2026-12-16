@@ -1,17 +1,32 @@
-/* Theater: library catalogue, detail sheet, and a controls-first player.
-   Every field from the API is treated as optional; art falls back to the
-   generated SVG endpoints. No transcoding happens here. */
+/* Shelf library: movies, shows, profiles, watchlist, progress, VLC handoff
+   and the inbuilt player. Every optional field is tolerated. */
 
 (() => {
   "use strict";
 
   const $ = (id) => document.getElementById(id);
+  const UI = window.ShelfUI || {
+    toast: () => ({ update() {}, close() {} }),
+    notify() {},
+    watchDownloads() {},
+  };
 
   const state = {
-    items: [],
-    detail: null,
+    movies: [],
+    shows: [],
+    playables: new Map(),
+    showsById: new Map(),
+    view: "movies",
+    query: "",
+    profiles: [],
+    avatars: [],
+    activeProfile: null,
+    profileState: { progress: {}, list: [], watched: {} },
+    settings: { player: "vlc" },
     detailItem: null,
+    detail: null,
     detailFocus: null,
+    detailSeason: null,
     playerFocus: null,
     player: {
       item: null,
@@ -22,6 +37,7 @@
       audioIndex: 0,
       subIndex: null,
       offset: 0,
+      startAt: 0,
       hlsMode: false,
       seekTarget: null,
       seekTimer: null,
@@ -30,30 +46,56 @@
       token: 0,
       error: false,
       closing: false,
+      progressTimer: null,
     },
   };
 
   const detailCache = new Map();
-  const shell = document.querySelector(".shell");
+  const shell = $("app-shell");
 
   const els = {
     loading: $("loading"),
-    content: $("content"),
-    rails: $("rails"),
+    viewRoot: $("view-root"),
+    grid: $("grid"),
     empty: $("empty"),
+    emptyTitle: $("empty-title"),
+    emptyText: $("empty-text"),
     noMatch: $("no-match"),
     fatal: $("fatal"),
     fatalReason: $("fatal-reason"),
     filter: $("filter"),
+    viewTitle: $("view-title"),
     railCount: $("rail-count"),
+    railStatus: $("rail-status"),
+    railStatusText: $("rail-status-text"),
+    connStatus: $("conn-status"),
+    connText: $("conn-text"),
+    profileSwitch: $("profile-switch"),
+    railAvatar: $("rail-avatar"),
+    railName: $("rail-name"),
+    gate: $("profile-gate"),
+    gateTitle: $("gate-title"),
+    gateSub: $("gate-sub"),
+    profileList: $("profile-list"),
+    profileForm: $("profile-form"),
+    profileFormTitle: $("profile-form-title"),
+    profileAdd: $("profile-add"),
+    profileName: $("profile-name"),
+    avatarOptions: $("avatar-options"),
+    profileCancel: $("profile-cancel"),
+    profileSubmit: $("profile-submit"),
+    profileStatus: $("profile-status"),
     hero: $("hero"),
     heroArt: $("hero-art"),
+    heroKind: $("hero-kind"),
     heroTitle: $("hero-title"),
     heroFacts: $("hero-facts"),
     heroGenres: $("hero-genres"),
     heroOverview: $("hero-overview"),
     heroRatings: $("hero-ratings"),
     heroPlay: $("hero-play"),
+    heroPlayLabel: $("hero-play-label"),
+    heroList: $("hero-list"),
     heroTrailer: $("hero-trailer"),
     heroDetail: $("hero-detail"),
     detailLayer: $("detail-layer"),
@@ -73,7 +115,21 @@
     detailSubs: $("detail-subs"),
     detailNote: $("detail-note"),
     detailPlay: $("detail-play"),
+    detailPlayLabel: $("detail-play-label"),
+    detailList: $("detail-list"),
+    detailWatched: $("detail-watched"),
     detailBack: $("detail-back"),
+    detailEpisodes: $("detail-episodes"),
+    detailEpisodesTitle: $("detail-episodes-title"),
+    detailSeason: $("detail-season"),
+    episodeList: $("episode-list"),
+    vlcLayer: $("vlc-layer"),
+    vlcName: $("vlc-name"),
+    vlcHelp: $("vlc-help"),
+    vlcRetry: $("vlc-retry"),
+    vlcPlaylist: $("vlc-playlist"),
+    vlcInbuilt: $("vlc-inbuilt"),
+    vlcClose: $("vlc-close"),
     player: $("player"),
     video: $("video"),
     playerTitle: $("player-title"),
@@ -138,32 +194,22 @@
     return `${size < 10 && i > 0 ? size.toFixed(1) : Math.round(size)} ${units[i]}`;
   }
 
-  function codec(value) {
-    return typeof value === "string" && value ? value.toUpperCase() : "";
-  }
-
-  function kindWord(item) {
-    return item.kind === "series" ? "Series" : "Movie";
-  }
-
-  function text(value) {
-    return typeof value === "string" && value.trim() ? value.trim() : null;
-  }
-
-  function strings(value) {
-    return Array.isArray(value)
-      ? value.filter((entry) => typeof entry === "string" && entry.trim()).map((entry) => entry.trim())
-      : [];
-  }
-
-  function rating(value) {
+  const codec = (value) => (typeof value === "string" && value ? value.toUpperCase() : "");
+  const text = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+  const strings = (value) => Array.isArray(value)
+    ? value.filter((entry) => typeof entry === "string" && entry.trim()).map((entry) => entry.trim())
+    : [];
+  const rating = (value) => {
     const number = Number(value);
     return Number.isFinite(number) && number > 0 ? number : null;
-  }
+  };
 
   function metaLine(item) {
     const parts = [];
     if (item.year) parts.push(String(item.year));
+    if (item.kind === "series" && item.episodeCount) {
+      parts.push(`${item.episodeCount} episode${item.episodeCount === 1 ? "" : "s"}`);
+    }
     const length = runtime(item.duration);
     if (length) parts.push(length);
     if (item.certification) parts.push(item.certification);
@@ -181,6 +227,739 @@
   function badgeRating(item) {
     const value = item.imdbRating || item.tmdbRating;
     return value ? value.toFixed(1) : "";
+  }
+
+  function normalizeItem(value) {
+    if (!value || typeof value !== "object") return null;
+    const id = typeof value.id === "string" ? value.id : "";
+    if (!id) return null;
+    const year = Number(value.year);
+    const duration = Number(value.duration);
+    const size = Number(value.size);
+    const season = Number(value.season);
+    const episode = Number(value.episode);
+    return {
+      id,
+      title: typeof value.title === "string" && value.title.trim() ? value.title.trim() : "Untitled",
+      year: Number.isFinite(year) && year > 1800 ? year : null,
+      kind: value.kind === "series" ? "series" : "movie",
+      size: Number.isFinite(size) && size > 0 ? size : null,
+      mtime: Number.isFinite(Number(value.mtime)) ? Number(value.mtime) : 0,
+      duration: Number.isFinite(duration) && duration > 0 ? duration : null,
+      container: typeof value.container === "string" ? value.container.toLowerCase() : "",
+      videoCodec: typeof value.videoCodec === "string" ? value.videoCodec.toLowerCase() : "",
+      audioTracks: Math.max(0, Math.floor(Number(value.audioTracks) || 0)),
+      subtitleTracks: Math.max(0, Math.floor(Number(value.subtitleTracks) || 0)),
+      poster: text(value.poster),
+      backdrop: text(value.backdrop),
+      description: text(value.description),
+      genres: strings(value.genres),
+      tmdbRating: rating(value.tmdbRating),
+      imdbRating: rating(value.imdbRating),
+      rtRating: text(value.rtRating),
+      certification: text(value.certification),
+      director: strings(value.director),
+      cast: strings(value.cast),
+      trailer: text(value.trailer),
+      playableDirect: value.playableDirect === true,
+      season: Number.isFinite(season) && season > 0 ? season : null,
+      episode: Number.isFinite(episode) && episode > 0 ? episode : null,
+      episodeTitle: text(value.episodeTitle),
+      showTitle: text(value.showTitle),
+      showId: text(value.showId),
+      episodeCount: Number.isFinite(Number(value.episodeCount)) ? Number(value.episodeCount) : 0,
+      seasons: null,
+    };
+  }
+
+  function normalizeShow(value) {
+    const base = normalizeItem(value);
+    if (!base) return null;
+    base.kind = "series";
+    base.seasons = Array.isArray(value.seasons)
+      ? value.seasons.map((season) => ({
+          season: Number(season.season) || 1,
+          episodes: (Array.isArray(season.episodes) ? season.episodes : [])
+            .map(normalizeItem).filter(Boolean),
+        })).filter((season) => season.episodes.length)
+      : [];
+    base.episodeCount = Number(value.episodeCount) || base.seasons.reduce((n, s) => n + s.episodes.length, 0);
+    return base;
+  }
+
+  function normalizeTrack(value, index) {
+    const track = value && typeof value === "object" ? value : {};
+    const given = Number(track.index);
+    const channels = Number(track.channels);
+    return {
+      index: Number.isInteger(given) && given >= 0 ? given : index,
+      lang: typeof track.lang === "string" ? track.lang : "",
+      title: typeof track.title === "string" ? track.title : "",
+      codec: typeof track.codec === "string" ? track.codec : "",
+      channels: Number.isFinite(channels) && channels > 0 ? channels : 0,
+    };
+  }
+
+  function fallbackTracks(item) {
+    return {
+      audio: Array.from({ length: item.audioTracks || 0 }, (_, i) => normalizeTrack({}, i)),
+      subtitles: Array.from({ length: item.subtitleTracks || 0 }, (_, i) => normalizeTrack({}, i)),
+    };
+  }
+
+  async function failure(response) {
+    try {
+      const body = await response.json();
+      if (body && typeof body.detail === "string") return body.detail;
+    } catch { /* not JSON */ }
+    return `Request failed (${response.status})`;
+  }
+
+  async function fetchDetail(item) {
+    if (detailCache.has(item.id)) return detailCache.get(item.id);
+    const response = await fetch(`/api/media/${encodeURIComponent(item.id)}`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) throw new Error(await failure(response));
+    const data = await response.json();
+    const body = data && typeof data === "object" ? data : {};
+    const base = normalizeItem(body.item) || item;
+    const rawTracks = body.tracks && typeof body.tracks === "object" ? body.tracks : {};
+    const fallback = fallbackTracks(base);
+    const detail = {
+      item: base,
+      tracks: {
+        audio: Array.isArray(rawTracks.audio) ? rawTracks.audio.map(normalizeTrack) : fallback.audio,
+        subtitles: Array.isArray(rawTracks.subtitles) ? rawTracks.subtitles.map(normalizeTrack) : fallback.subtitles,
+      },
+      directUrl: typeof body.directUrl === "string" && body.directUrl
+        ? body.directUrl
+        : `/api/stream/${encodeURIComponent(item.id)}`,
+      hlsUrl: typeof body.hlsUrl === "string" && body.hlsUrl ? body.hlsUrl : null,
+    };
+    detailCache.set(item.id, detail);
+    return detail;
+  }
+
+  /* ---------- art ---------- */
+
+  function mediaUrl(url) {
+    if (!url) return null;
+    if (url.startsWith("/")) return url;
+    if (/^https?:\/\//i.test(url)) return `/api/art?u=${encodeURIComponent(url)}`;
+    return null;
+  }
+
+  function artworkId(item) {
+    if (item && item.seasons) {
+      for (const season of item.seasons) {
+        if (season.episodes && season.episodes.length) return season.episodes[0].id;
+      }
+    }
+    return item ? item.id : "";
+  }
+
+  function posterFallback(item) {
+    return `/api/poster/${encodeURIComponent(artworkId(item))}.svg`;
+  }
+
+  function backdropFallback(item) {
+    return `/api/backdrop/${encodeURIComponent(artworkId(item))}.svg`;
+  }
+
+  function posterSources(item) {
+    const remote = mediaUrl(item.poster);
+    if (remote) return { primary: remote, fallback: posterFallback(item) };
+    // no catalogue poster: use a cached video frame, then the generated card
+    if (item.container) {
+      return { primary: `/api/thumb/${encodeURIComponent(item.id)}.jpg`, fallback: posterFallback(item) };
+    }
+    return { primary: posterFallback(item), fallback: posterFallback(item) };
+  }
+
+  function art(img, preferred, fallback, alt) {
+    img.alt = alt || "";
+    img.onerror = () => {
+      img.onerror = null;
+      if (img.src !== fallback) img.src = fallback;
+    };
+    img.src = preferred || fallback;
+  }
+
+  /* ---------- connection ---------- */
+
+  function setConnection(ok, message) {
+    state.connection = ok;
+    els.railStatus.dataset.state = ok ? "ok" : "bad";
+    els.railStatusText.textContent = message || (ok ? "Connected" : "Server offline");
+    els.connStatus.dataset.state = ok ? "ok" : "bad";
+    els.connText.textContent = ok ? "Connected" : "Offline";
+  }
+
+  /* ---------- profiles ---------- */
+
+  function progressEntries() {
+    const progress = state.profileState.progress || {};
+    return Object.entries(progress)
+      .filter(([id, entry]) => entry && state.playables.has(id))
+      .map(([id, entry]) => ({ item: state.playables.get(id), ...entry }))
+      .sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  }
+
+  function progressFor(id) {
+    const entry = (state.profileState.progress || {})[id];
+    if (!entry || !entry.duration) return null;
+    const ratio = Math.min(1, Math.max(0, entry.position / entry.duration));
+    if (ratio < 0.01 || ratio >= 0.96) return null;
+    return { position: entry.position, duration: entry.duration, ratio };
+  }
+
+  function isWatched(id) {
+    return Boolean((state.profileState.watched || {})[id]);
+  }
+
+  function inList(id) {
+    return (state.profileState.list || []).includes(id);
+  }
+
+  function resumePosition(item) {
+    const p = progressFor(item.id);
+    if (!p) return 0;
+    return p.position > 5 && p.position < p.duration - 10 ? p.position : 0;
+  }
+
+  async function toggleList(id, title) {
+    if (!state.activeProfile) return;
+    const pid = state.activeProfile.id;
+    const adding = !inList(id);
+    try {
+      const response = await fetch(
+        `/api/profiles/${encodeURIComponent(pid)}/list/${encodeURIComponent(id)}`,
+        { method: adding ? "PUT" : "DELETE" }
+      );
+      if (!response.ok) throw new Error(await failure(response));
+      const next = await response.json();
+      state.profileState = mergeState(next);
+      UI.toast(adding ? `Added to My List${title ? ` · ${title}` : ""}` : "Removed from My List", {
+        tone: adding ? "ok" : "info",
+      });
+      syncListButtons();
+      if (state.view === "list") renderView();
+    } catch (error) {
+      UI.toast(error && error.message ? error.message : "Could not update My List", { tone: "bad" });
+    }
+  }
+
+  function mergeState(next) {
+    const base = state.profileState || {};
+    return {
+      progress: next && next.progress && typeof next.progress === "object" ? next.progress : base.progress || {},
+      list: Array.isArray(next && next.list) ? next.list : base.list || [],
+      watched: next && next.watched && typeof next.watched === "object" ? next.watched : base.watched || {},
+    };
+  }
+
+  async function saveProgress(item, position, duration, options = {}) {
+    if (!state.activeProfile || !item) return;
+    const pid = state.activeProfile.id;
+    const pos = Math.max(0, Number(position) || 0);
+    const dur = Math.max(0, Number(duration) || item.duration || 0);
+    const ratio = dur > 0 ? pos / dur : 0;
+    const progress = state.profileState.progress;
+    const watched = state.profileState.watched;
+    if (dur > 0 && ratio >= 0.95) {
+      delete progress[item.id];
+      watched[item.id] = Date.now() / 1000;
+    } else if (pos < 5 && ratio < 0.02) {
+      delete progress[item.id];
+    } else if (ratio > 0.01 || pos > 5) {
+      delete watched[item.id];
+      progress[item.id] = {
+        position: pos,
+        duration: dur,
+        updated: Date.now() / 1000,
+      };
+    }
+    try {
+      await fetch(
+        `/api/profiles/${encodeURIComponent(pid)}/progress/${encodeURIComponent(item.id)}`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ position: pos, duration: dur }),
+          keepalive: Boolean(options.keepalive),
+        }
+      );
+    } catch { /* offline; local state keeps the resume point for this session */ }
+  }
+
+  function renderProfileChip() {
+    const profile = state.activeProfile;
+    if (!profile) return;
+    els.railAvatar.src = `/api/avatar/${encodeURIComponent(profile.avatar)}.svg`;
+    els.railAvatar.alt = "";
+    els.railName.textContent = profile.name;
+  }
+
+  function showGate(forceForm = false) {
+    els.gate.hidden = false;
+    shell.inert = true;
+    document.body.classList.add("locked");
+    const none = state.profiles.length === 0;
+    els.gateTitle.textContent = none ? "Create your profile" : "Who's watching?";
+    els.gateSub.textContent = none
+      ? "Pick a name and a fun avatar. Progress and My List stay separate for every profile."
+      : "Pick a profile to keep your list and progress separate.";
+
+    els.profileList.replaceChildren();
+    for (const profile of state.profiles) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "profile-card";
+      if (state.activeProfile && state.activeProfile.id === profile.id) {
+        button.classList.add("is-active");
+      }
+      button.setAttribute("role", "listitem");
+      button.setAttribute("aria-label", `Continue as ${profile.name}`);
+      const wrap = document.createElement("span");
+      wrap.className = "profile-avatar";
+      const img = document.createElement("img");
+      img.src = `/api/avatar/${encodeURIComponent(profile.avatar)}.svg`;
+      img.alt = "";
+      img.loading = "lazy";
+      wrap.appendChild(img);
+      const name = document.createElement("span");
+      name.className = "profile-name";
+      name.textContent = profile.name;
+      button.append(wrap, name);
+      button.addEventListener("click", () => chooseProfile(profile));
+      els.profileList.appendChild(button);
+    }
+    els.profileAdd.hidden = none || state.profiles.length >= 8;
+    els.profileForm.hidden = !forceForm && !none;
+    els.profileStatus.textContent = "";
+    if (!forceForm && !none) {
+      els.profileAdd.hidden = false;
+    }
+    if (!els.profileForm.hidden) buildAvatarPicker();
+    const target = none || forceForm
+      ? els.profileName
+      : (els.profileList.querySelector(".profile-card") || els.profileAdd);
+    if (target && typeof target.focus === "function") {
+      window.setTimeout(() => target.focus(), 40);
+    }
+  }
+
+  function hideGate() {
+    els.gate.hidden = true;
+    shell.inert = false;
+    document.body.classList.remove("locked");
+  }
+
+  let pickedAvatar = "fox";
+
+  function buildAvatarPicker() {
+    pickedAvatar = state.avatars.includes(pickedAvatar) ? pickedAvatar : (state.avatars[0] || "fox");
+    els.avatarOptions.replaceChildren();
+    for (const name of state.avatars) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "avatar-choice";
+      button.dataset.avatar = name;
+      button.setAttribute("aria-pressed", String(name === pickedAvatar));
+      button.setAttribute("aria-label", `${name} avatar`);
+      const img = document.createElement("img");
+      img.src = `/api/avatar/${encodeURIComponent(name)}.svg`;
+      img.alt = "";
+      button.appendChild(img);
+      button.addEventListener("click", () => {
+        pickedAvatar = name;
+        for (const choice of els.avatarOptions.children) {
+          choice.setAttribute("aria-pressed", String(choice.dataset.avatar === name));
+        }
+      });
+      els.avatarOptions.appendChild(button);
+    }
+  }
+
+  async function chooseProfile(profile) {
+    state.activeProfile = profile;
+    try { localStorage.setItem("shelf.profile", profile.id); } catch { /* storage blocked */ }
+    try {
+      const response = await fetch(`/api/profiles/${encodeURIComponent(profile.id)}/state`, {
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) throw new Error(await failure(response));
+      state.profileState = mergeState(await response.json());
+    } catch {
+      state.profileState = { progress: {}, list: [], watched: {} };
+    }
+    hideGate();
+    renderProfileChip();
+    if (state.loaded) renderView();
+  }
+
+  async function loadProfiles() {
+    try {
+      const response = await fetch("/api/profiles", { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(await failure(response));
+      const data = await response.json();
+      state.profiles = Array.isArray(data.profiles) ? data.profiles : [];
+      state.avatars = Array.isArray(data.avatars) && data.avatars.length
+        ? data.avatars
+        : ["fox", "panda", "cat", "robot", "alien", "ghost", "bear", "rocket"];
+    } catch {
+      state.profiles = [];
+      state.avatars = ["fox", "panda", "cat", "robot", "alien", "ghost", "bear", "rocket"];
+    }
+    let saved = "";
+    try { saved = localStorage.getItem("shelf.profile") || ""; } catch { saved = ""; }
+    const found = state.profiles.find((p) => p.id === saved);
+    if (found) {
+      await chooseProfile(found);
+    } else {
+      state.activeProfile = null;
+      showGate();
+    }
+  }
+
+  function wireProfiles() {
+    els.profileAdd.addEventListener("click", () => {
+      els.profileForm.hidden = false;
+      els.profileAdd.hidden = true;
+      els.profileName.value = "";
+      els.profileStatus.textContent = "";
+      pickedAvatar = state.avatars[0] || "fox";
+      buildAvatarPicker();
+      els.profileName.focus();
+    });
+    els.profileCancel.addEventListener("click", () => {
+      els.profileForm.hidden = true;
+      els.profileAdd.hidden = state.profiles.length === 0;
+      const first = els.profileList.querySelector(".profile-card");
+      if (first) first.focus();
+    });
+    els.profileForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const name = els.profileName.value.trim();
+      if (!name) {
+        els.profileStatus.textContent = "Enter a profile name";
+        els.profileName.focus();
+        return;
+      }
+      els.profileSubmit.disabled = true;
+      els.profileStatus.textContent = "Creating…";
+      try {
+        const response = await fetch("/api/profiles", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name, avatar: pickedAvatar }),
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          els.profileStatus.textContent = body.detail || "Could not create the profile";
+          return;
+        }
+        state.profiles = Array.isArray(body.profiles) ? body.profiles : state.profiles;
+        const created = body.profile || state.profiles[state.profiles.length - 1];
+        els.profileForm.hidden = true;
+        if (created) await chooseProfile(created);
+      } catch {
+        els.profileStatus.textContent = "Cannot reach the server";
+      } finally {
+        els.profileSubmit.disabled = false;
+      }
+    });
+    els.profileSwitch.addEventListener("click", () => showGate());
+  }
+
+  /* ---------- library ---------- */
+
+  function setLoading(on) {
+    els.loading.hidden = !on;
+    els.viewRoot.hidden = on;
+  }
+
+  function showFatal(message) {
+    setLoading(false);
+    els.viewRoot.hidden = true;
+    els.fatal.hidden = false;
+    els.fatalReason.textContent = message || "The server did not answer.";
+    setConnection(false, "Server offline");
+  }
+
+  let libraryPromise = null;
+
+  async function loadLibrary() {
+    if (libraryPromise) return libraryPromise;
+    els.fatal.hidden = true;
+    setLoading(true);
+    els.noMatch.hidden = true;
+    libraryPromise = (async () => {
+      try {
+        const response = await fetch("/api/library", { headers: { Accept: "application/json" } });
+        if (!response.ok) throw new Error(await failure(response));
+        const data = await response.json();
+        const rawMovies = Array.isArray(data.movies)
+          ? data.movies
+          : (Array.isArray(data.items) ? data.items.filter((it) => it.kind === "movie") : []);
+        state.movies = rawMovies.map(normalizeItem).filter(Boolean);
+        state.shows = (Array.isArray(data.shows) ? data.shows : []).map(normalizeShow).filter(Boolean);
+        state.playables = new Map();
+        state.showsById = new Map();
+        for (const movie of state.movies) state.playables.set(movie.id, movie);
+        for (const show of state.shows) {
+          state.showsById.set(show.id, show);
+          for (const season of show.seasons) {
+            for (const episode of season.episodes) {
+              episode.season = episode.season || season.season;
+              state.playables.set(episode.id, episode);
+            }
+          }
+        }
+        state.loaded = true;
+        setConnection(true, "Connected");
+        els.loading.hidden = true;
+        renderView();
+      } catch (error) {
+        libraryPromise = null;
+        showFatal(error && error.message ? error.message : "The server did not answer.");
+      }
+    })();
+    return libraryPromise;
+  }
+
+  /* ---------- cards & views ---------- */
+
+  function cardProgress(item) {
+    if (state.playables.has(item.id)) {
+      const p = progressFor(item.id);
+      if (p) return p;
+    }
+    if (item.seasons) {
+      let best = null;
+      for (const season of item.seasons) {
+        for (const episode of season.episodes) {
+          const p = progressFor(episode.id);
+          if (p && (!best || (state.profileState.progress[episode.id].updated || 0) > (best.updated || 0))) {
+            best = { ...p, updated: state.profileState.progress[episode.id].updated || 0 };
+          }
+        }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  function cardTitle(item) {
+    if (item.season && item.episode && item.showTitle) {
+      return `${item.showTitle} · S${String(item.season).padStart(2, "0")}E${String(item.episode).padStart(2, "0")}`;
+    }
+    return item.title;
+  }
+
+  function cardSub(item) {
+    const parts = [];
+    if (item.seasons) {
+      const count = item.episodeCount || 0;
+      parts.push(count ? `${count} episode${count === 1 ? "" : "s"}` : "Series");
+      if (item.year) parts.unshift(String(item.year));
+    } else if (item.season && item.episode) {
+      const p = progressFor(item.id);
+      if (p) parts.push(`Resume ${clock(p.position)}`);
+      else if (runtime(item.duration)) parts.push(runtime(item.duration));
+      else parts.push(`S${item.season} E${item.episode}`);
+    } else {
+      if (item.year) parts.push(String(item.year));
+      const p = progressFor(item.id);
+      if (p) parts.push(`Resume ${clock(p.position)}`);
+      else if (runtime(item.duration)) parts.push(runtime(item.duration));
+      else parts.push("Movie");
+    }
+    return parts.join(" · ");
+  }
+
+  function card(item) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "card";
+    button.dataset.id = item.id;
+    const isShow = Boolean(item.seasons);
+    button.setAttribute(
+      "aria-label",
+      `Open ${cardTitle(item)}${item.year ? `, ${item.year}` : ""}${isShow ? ", series" : ""}`
+    );
+
+    const poster = document.createElement("span");
+    poster.className = "poster";
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.decoding = "async";
+    const sources = posterSources(item);
+    art(img, sources.primary, sources.fallback);
+    poster.appendChild(img);
+
+    const badge = badgeRating(item);
+    if (badge) {
+      const score = document.createElement("span");
+      score.className = "card-rating";
+      score.textContent = badge;
+      poster.appendChild(score);
+    }
+    if (isShow) {
+      const tag = document.createElement("span");
+      tag.className = "card-kind";
+      tag.textContent = "Series";
+      poster.appendChild(tag);
+    }
+    const p = cardProgress(item);
+    if (p) {
+      const bar = document.createElement("span");
+      bar.className = "card-progress";
+      const fill = document.createElement("i");
+      fill.style.width = `${Math.round(p.ratio * 100)}%`;
+      bar.appendChild(fill);
+      poster.appendChild(bar);
+    }
+
+    const title = document.createElement("span");
+    title.className = "card-title";
+    title.textContent = cardTitle(item);
+
+    const sub = document.createElement("span");
+    sub.className = "card-sub";
+    sub.textContent = cardSub(item);
+
+    button.append(poster, title, sub);
+    button.addEventListener("click", () => {
+      if (isShow) openDetail(item);
+      else if (item.season) openDetail(item);
+      else openDetail(item);
+    });
+    return button;
+  }
+
+  function showEmpty(title, body, showLink) {
+    els.empty.hidden = false;
+    els.emptyTitle.textContent = title;
+    els.emptyText.textContent = body;
+    const link = els.empty.querySelector("a");
+    if (link) link.hidden = !showLink;
+    els.grid.replaceChildren();
+  }
+
+  function renderGrid(items, emptyTitle, emptyBody, showLink) {
+    els.empty.hidden = true;
+    els.noMatch.hidden = true;
+    if (!items.length) {
+      showEmpty(emptyTitle, emptyBody, showLink);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const item of items) frag.appendChild(card(item));
+    els.grid.replaceChildren(frag);
+  }
+
+  function viewItems() {
+    if (state.view === "movies") return state.movies;
+    if (state.view === "shows") return state.shows;
+    if (state.view === "list") {
+      const ids = state.profileState.list || [];
+      const out = [];
+      for (const id of ids) {
+        const item = state.showsById.get(id) || state.playables.get(id);
+        if (item) out.push(item);
+      }
+      return out;
+    }
+    if (state.view === "continue") {
+      const seenShows = new Set();
+      const out = [];
+      for (const entry of progressEntries()) {
+        out.push(entry.item);
+        if (entry.item.showId) seenShows.add(entry.item.showId);
+      }
+      return out;
+    }
+    return [];
+  }
+
+  const VIEW_TITLES = {
+    movies: "Movies",
+    shows: "Shows",
+    list: "My List",
+    continue: "Continue Watching",
+  };
+
+  function renderView() {
+    if (!state.activeProfile) return;
+    els.loading.hidden = true;
+    els.viewRoot.hidden = false;
+    const query = state.query.trim().toLowerCase();
+    const viewItemsList = viewItems();
+
+    els.viewTitle.textContent = query ? "Search" : (VIEW_TITLES[state.view] || "Movies");
+    for (const button of document.querySelectorAll(".rail-nav [data-view]")) {
+      button.setAttribute("aria-current", button.dataset.view === state.view && !query ? "page" : "false");
+      if (button.dataset.view === state.view && !query) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
+    els.railCount.textContent = `${state.movies.length} movies · ${state.shows.length} shows`;
+
+    if (query) {
+      els.hero.hidden = true;
+      const results = [];
+      for (const movie of state.movies) {
+        if (movie.title.toLowerCase().includes(query)) results.push(movie);
+      }
+      for (const show of state.shows) {
+        if (show.title.toLowerCase().includes(query)) results.push(show);
+      }
+      if (!results.length) {
+        renderGrid([], "", "", false);
+        els.empty.hidden = true;
+        els.grid.replaceChildren();
+        els.noMatch.hidden = false;
+        els.noMatch.textContent = `No movies or shows match “${state.query.trim()}”.`;
+        return;
+      }
+      renderGrid(results, "", "", false);
+      return;
+    }
+
+    if (state.view === "list") {
+      els.hero.hidden = true;
+      renderGrid(viewItemsList, "Your list is empty",
+        "Open a movie or show and choose My List to keep it here.", false);
+      return;
+    }
+    if (state.view === "continue") {
+      els.hero.hidden = true;
+      renderGrid(viewItemsList, "Nothing in progress",
+        "Start watching something in the player and you can pick it up here.", false);
+      return;
+    }
+    if (state.view === "movies") {
+      if (!state.movies.length) {
+        els.hero.hidden = true;
+        renderGrid([], "No movies yet",
+          "Finished movies appear here. Add a magnet or direct link on Downloads.", true);
+        return;
+      }
+      renderHero(state.movies[0]);
+      renderGrid(state.movies, "", "", false);
+      return;
+    }
+    if (state.view === "shows") {
+      if (!state.shows.length) {
+        els.hero.hidden = true;
+        renderGrid([], "No shows yet",
+          "Put episodes in a show folder (S01E01 style) and they appear here automatically.", true);
+        return;
+      }
+      renderHero(state.shows[0]);
+      renderGrid(state.shows, "", "", false);
+    }
   }
 
   function renderRatings(node, item) {
@@ -220,6 +999,85 @@
     node.hidden = false;
   }
 
+  function playLabelFor(item) {
+    if (item.seasons) {
+      const target = nextEpisodeForShow(item);
+      if (!target) return "Play";
+      const p = progressFor(target.id);
+      return p ? `Resume S${target.season}E${target.episode}` : `Play S${target.season}E${target.episode}`;
+    }
+    const p = progressFor(item.id);
+    return p ? `Resume ${clock(p.position)}` : "Play";
+  }
+
+  function nextEpisodeForShow(show) {
+    const episodes = [];
+    for (const season of show.seasons) for (const ep of season.episodes) episodes.push(ep);
+    if (!episodes.length) return null;
+    let picked = null;
+    for (const ep of episodes) {
+      const p = state.profileState.progress[ep.id];
+      if (p && (!picked || (p.updated || 0) > (picked.updated || 0))) picked = { ep, updated: p.updated || 0 };
+    }
+    if (picked) return picked.ep;
+    const unwatched = episodes.find((ep) => !isWatched(ep.id));
+    return unwatched || episodes[0];
+  }
+
+  function renderHero(item) {
+    els.hero.hidden = false;
+    const artUrl = mediaUrl(item.backdrop);
+    const fallback = item.container
+      ? `/api/thumb/${encodeURIComponent(item.id)}.jpg` : backdropFallback(item);
+    art(els.heroArt, artUrl || fallback, backdropFallback(item));
+    els.heroKind.textContent = item.seasons ? "Series" : "Movie";
+    els.heroTitle.textContent = cardTitle(item);
+    els.heroFacts.textContent = metaLine(item);
+    renderGenres(els.heroGenres, item);
+    els.heroOverview.textContent = item.description || "";
+    els.heroOverview.hidden = !item.description;
+    renderRatings(els.heroRatings, item);
+    renderTrailer(els.heroTrailer, item.trailer);
+    els.heroPlayLabel.textContent = playLabelFor(item);
+    els.heroPlay.onclick = () => {
+      if (item.seasons) playShow(item);
+      else playItem(item, { audio: 0, subtitle: null });
+    };
+    els.heroDetail.onclick = () => openDetail(item);
+    const syncHeroList = () => {
+      const has = inList(item.id);
+      els.heroList.textContent = has ? "In My List" : "My List";
+      els.heroList.setAttribute("aria-pressed", String(has));
+    };
+    syncHeroList();
+    els.heroList.onclick = async () => {
+      await toggleList(item.id, item.title);
+      syncHeroList();
+    };
+  }
+
+  function playShow(show) {
+    const ep = nextEpisodeForShow(show);
+    if (!ep) {
+      UI.toast("No playable episodes found", { tone: "bad" });
+      return;
+    }
+    playItem(ep, {});
+  }
+
+  /* ---------- detail ---------- */
+
+  function fact(label, value) {
+    if (!value) return null;
+    const row = document.createElement("div");
+    const term = document.createElement("dt");
+    term.textContent = label;
+    const description = document.createElement("dd");
+    description.textContent = value;
+    row.append(term, description);
+    return row;
+  }
+
   function renderPeople(item) {
     const rows = [
       fact("Director", item.director.join(", ")),
@@ -235,305 +1093,6 @@
     if (track.codec) extras.push(track.codec.toUpperCase());
     if (track.channels) extras.push(`${track.channels} ch`);
     return extras.length ? `${name} · ${extras.join(" · ")}` : name;
-  }
-
-  /* ---------- API ---------- */
-
-  async function failure(response) {
-    try {
-      const body = await response.json();
-      if (body && typeof body.detail === "string") return body.detail;
-    } catch { /* body is not JSON */ }
-    return `Request failed (${response.status})`;
-  }
-
-  function normalizeItem(value) {
-    if (!value || typeof value !== "object") return null;
-    const id = typeof value.id === "string" ? value.id : "";
-    if (!id) return null;
-    const year = Number(value.year);
-    const duration = Number(value.duration);
-    const size = Number(value.size);
-    const audioTracks = Number(value.audioTracks);
-    const subtitleTracks = Number(value.subtitleTracks);
-    return {
-      id,
-      title: typeof value.title === "string" && value.title.trim() ? value.title.trim() : "Untitled",
-      year: Number.isFinite(year) && year > 1800 ? year : null,
-      kind: value.kind === "series" ? "series" : "movie",
-      size: Number.isFinite(size) && size > 0 ? size : null,
-      mtime: Number.isFinite(Number(value.mtime)) ? Number(value.mtime) : null,
-      duration: Number.isFinite(duration) && duration > 0 ? duration : null,
-      container: typeof value.container === "string" ? value.container.toLowerCase() : "",
-      videoCodec: typeof value.videoCodec === "string" ? value.videoCodec.toLowerCase() : "",
-      audioTracks: Number.isFinite(audioTracks) && audioTracks > 0 ? Math.floor(audioTracks) : 0,
-      subtitleTracks: Number.isFinite(subtitleTracks) && subtitleTracks > 0 ? Math.floor(subtitleTracks) : 0,
-      poster: typeof value.poster === "string" && value.poster ? value.poster : null,
-      backdrop: typeof value.backdrop === "string" && value.backdrop ? value.backdrop : null,
-      description: text(value.description),
-      genres: strings(value.genres),
-      tmdbRating: rating(value.tmdbRating),
-      imdbRating: rating(value.imdbRating),
-      rtRating: text(value.rtRating),
-      certification: text(value.certification),
-      director: strings(value.director),
-      cast: strings(value.cast),
-      trailer: text(value.trailer),
-      playableDirect: value.playableDirect === true,
-    };
-  }
-
-  function normalizeTrack(value, index) {
-    const track = value && typeof value === "object" ? value : {};
-    const given = Number(track.index);
-    const channels = Number(track.channels);
-    return {
-      index: Number.isInteger(given) && given >= 0 ? given : index,
-      lang: typeof track.lang === "string" ? track.lang : "",
-      title: typeof track.title === "string" ? track.title : "",
-      codec: typeof track.codec === "string" ? track.codec : "",
-      channels: Number.isFinite(channels) && channels > 0 ? channels : 0,
-    };
-  }
-
-  function fallbackTracks(item) {
-    return {
-      audio: Array.from({ length: item.audioTracks }, (_, index) => normalizeTrack({}, index)),
-      subtitles: Array.from({ length: item.subtitleTracks }, (_, index) => normalizeTrack({}, index)),
-    };
-  }
-
-  async function fetchDetail(item) {
-    if (detailCache.has(item.id)) return detailCache.get(item.id);
-    const response = await fetch(`/api/media/${encodeURIComponent(item.id)}`, {
-      headers: { Accept: "application/json" },
-    });
-    if (!response.ok) throw new Error(await failure(response));
-    const data = await response.json();
-    const body = data && typeof data === "object" ? data : {};
-    const base = normalizeItem(body.item) || item;
-    const tracks = body.tracks && typeof body.tracks === "object" ? body.tracks : {};
-    const fallback = fallbackTracks(base);
-    const detail = {
-      item: base,
-      tracks: {
-        audio: Array.isArray(tracks.audio)
-          ? tracks.audio.map(normalizeTrack)
-          : fallback.audio,
-        subtitles: Array.isArray(tracks.subtitles)
-          ? tracks.subtitles.map(normalizeTrack)
-          : fallback.subtitles,
-      },
-      directUrl: typeof body.directUrl === "string" && body.directUrl
-        ? body.directUrl
-        : `/api/stream/${encodeURIComponent(item.id)}`,
-      hlsUrl: typeof body.hlsUrl === "string" && body.hlsUrl ? body.hlsUrl : null,
-    };
-    detailCache.set(item.id, detail);
-    return detail;
-  }
-
-  /* ---------- art ---------- */
-
-  function posterFallback(item) {
-    return `/api/poster/${encodeURIComponent(item.id)}.svg`;
-  }
-
-  function backdropFallback(item) {
-    return `/api/backdrop/${encodeURIComponent(item.id)}.svg`;
-  }
-
-  function art(img, preferred, fallback, alt) {
-    img.alt = alt || "";
-    img.onerror = () => {
-      img.onerror = null;
-      img.src = fallback;
-    };
-    img.src = preferred || fallback;
-  }
-
-  /* ---------- loading ---------- */
-
-  function setLoading(on) {
-    els.loading.hidden = !on;
-    els.content.hidden = on;
-  }
-
-  function showFatal(message) {
-    setLoading(false);
-    els.content.hidden = true;
-    els.fatal.hidden = false;
-    els.fatalReason.textContent = message || "The server did not answer.";
-  }
-
-  async function loadLibrary() {
-    els.fatal.hidden = true;
-    setLoading(true);
-    els.empty.hidden = true;
-    els.noMatch.hidden = true;
-    try {
-      const response = await fetch("/api/library", { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error(await failure(response));
-      const data = await response.json();
-      const raw = data && Array.isArray(data.items) ? data.items : [];
-      const items = raw.map(normalizeItem).filter(Boolean);
-      if (items.some((item) => item.mtime !== null)) {
-        items.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
-      }
-      state.items = items;
-      renderLibrary();
-    } catch (error) {
-      showFatal(error && error.message ? error.message : "The server did not answer.");
-    }
-  }
-
-  function renderLibrary() {
-    setLoading(false);
-    els.content.hidden = false;
-    els.railCount.textContent = state.items.length
-      ? `${state.items.length} title${state.items.length === 1 ? "" : "s"}`
-      : "Local library";
-
-    if (!state.items.length) {
-      els.hero.hidden = true;
-      els.rails.replaceChildren();
-      els.empty.hidden = false;
-      els.noMatch.hidden = true;
-      return;
-    }
-
-    els.empty.hidden = true;
-    renderHero(state.items[0]);
-    renderRails(els.filter.value.trim());
-  }
-
-  function renderHero(item) {
-    els.hero.hidden = false;
-    art(els.heroArt, item.backdrop, backdropFallback(item));
-    els.heroTitle.textContent = item.title;
-    els.heroFacts.textContent = metaLine(item);
-    renderGenres(els.heroGenres, item);
-    els.heroOverview.textContent = item.description || "";
-    els.heroOverview.hidden = !item.description;
-    renderRatings(els.heroRatings, item);
-    renderTrailer(els.heroTrailer, item.trailer);
-    els.heroPlay.onclick = () => playItem(item, { audio: 0, subtitle: null });
-    els.heroDetail.onclick = () => openDetail(item);
-  }
-
-  /* ---------- rails ---------- */
-
-  function dedupe(items) {
-    const seen = new Set();
-    return items.filter((item) => {
-      const key = `${item.title.toLowerCase()}::${item.year || ""}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-  }
-
-  function card(item) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "card";
-    button.setAttribute("aria-label", `Open ${item.title}${item.year ? `, ${item.year}` : ""}`);
-
-    const poster = document.createElement("span");
-    poster.className = "poster";
-    const img = document.createElement("img");
-    img.loading = "lazy";
-    img.decoding = "async";
-    art(img, item.poster, posterFallback(item));
-    poster.appendChild(img);
-
-    const badge = badgeRating(item);
-    if (badge) {
-      const score = document.createElement("span");
-      score.className = "card-rating";
-      score.textContent = badge;
-      poster.appendChild(score);
-    }
-
-    const title = document.createElement("span");
-    title.className = "card-title";
-    title.textContent = item.title;
-
-    const sub = document.createElement("span");
-    sub.className = "card-sub";
-    const subParts = [];
-    if (item.year) subParts.push(String(item.year));
-    if (item.duration) subParts.push(runtime(item.duration));
-    if (!subParts.length) subParts.push(kindWord(item));
-    sub.textContent = subParts.join(" · ");
-
-    button.append(poster, title, sub);
-    button.addEventListener("click", () => openDetail(item));
-    return button;
-  }
-
-  function railSection(title, items, query) {
-    const list = query
-      ? items.filter((item) => item.title.toLowerCase().includes(query))
-      : items;
-    if (!list.length) return null;
-
-    const section = document.createElement("section");
-    section.className = "rail-section";
-    section.setAttribute("aria-label", title);
-
-    const head = document.createElement("div");
-    head.className = "rail-head";
-    const heading = document.createElement("h2");
-    heading.textContent = title;
-    const count = document.createElement("span");
-    count.textContent = String(list.length);
-    head.append(heading, count);
-
-    const track = document.createElement("div");
-    track.className = "rail-track";
-    track.append(...list.map(card));
-
-    section.append(head, track);
-    return section;
-  }
-
-  function renderRails(rawQuery) {
-    const query = String(rawQuery || "").trim().toLowerCase();
-    const sections = [
-      ["Recently added", dedupe(state.items).slice(0, 16)],
-      ["Movies", dedupe(state.items.filter((item) => item.kind === "movie"))],
-      ["Series", dedupe(state.items.filter((item) => item.kind === "series"))],
-    ];
-
-    const nodes = [];
-    let matches = 0;
-    for (const [title, items] of sections) {
-      if (query) matches += items.filter((item) => item.title.toLowerCase().includes(query)).length;
-      const node = railSection(title, items, query);
-      if (node) nodes.push(node);
-    }
-
-    els.rails.replaceChildren(...nodes);
-    if (query && matches === 0) {
-      els.noMatch.hidden = false;
-      els.noMatch.textContent = `No titles match “${rawQuery.trim()}”.`;
-    } else {
-      els.noMatch.hidden = true;
-    }
-  }
-
-  /* ---------- detail ---------- */
-
-  function fact(label, value) {
-    if (!value) return null;
-    const row = document.createElement("div");
-    const term = document.createElement("dt");
-    term.textContent = label;
-    const description = document.createElement("dd");
-    description.textContent = value;
-    row.append(term, description);
-    return row;
   }
 
   function fillTrackSelect(select, tracks, kind, selected) {
@@ -558,18 +1117,15 @@
   function renderDetailTracks(tracks) {
     const audio = Array.isArray(tracks.audio) ? tracks.audio : [];
     const subtitles = Array.isArray(tracks.subtitles) ? tracks.subtitles : [];
-
     fillTrackSelect(els.detailAudio, audio, "audio", audio[0] ? audio[0].index : 0);
     fillTrackSelect(els.detailSubs, subtitles, "subtitles", null);
-
     els.detailAudio.parentElement.hidden = audio.length <= 1;
     els.detailSubs.parentElement.hidden = subtitles.length === 0;
-    els.detailTracks.hidden = els.detailAudio.parentElement.hidden
-      && els.detailSubs.parentElement.hidden;
+    els.detailTracks.hidden = els.detailAudio.parentElement.hidden && els.detailSubs.parentElement.hidden;
   }
 
   function renderDetailInfo(item) {
-    els.detailTitle.textContent = item.title;
+    els.detailTitle.textContent = cardTitle(item);
     els.detailMeta.textContent = metaLine(item);
     renderRatings(els.detailRatings, item);
     renderGenres(els.detailGenres, item);
@@ -577,8 +1133,9 @@
     els.detailOverview.hidden = !item.description;
     renderPeople(item);
     renderTrailer(els.detailTrailer, item.trailer);
-    art(els.detailArt, item.backdrop, backdropFallback(item));
-    art(els.detailPoster, item.poster, posterFallback(item));
+    art(els.detailArt, mediaUrl(item.backdrop), backdropFallback(item));
+    const poster = posterSources(item);
+    art(els.detailPoster, poster.primary, poster.fallback);
   }
 
   function renderDetailFacts(base) {
@@ -595,40 +1152,172 @@
     els.detailFacts.hidden = facts.length === 0;
   }
 
+  function syncListButtons() {
+    const item = state.detailItem;
+    if (item) {
+      const has = inList(item.id);
+      els.detailList.textContent = has ? "In My List" : "My List";
+      els.detailList.setAttribute("aria-pressed", String(has));
+    }
+    if (!els.hero.hidden) {
+      const current = state.view === "shows" ? state.shows[0] : state.movies[0];
+      const searchQuery = state.query.trim();
+      if (current && !searchQuery) {
+        const has = inList(current.id);
+        els.heroList.textContent = has ? "In My List" : "My List";
+        els.heroList.setAttribute("aria-pressed", String(has));
+      }
+    }
+  }
+
+  function renderEpisodeList(show) {
+    const seasonNumber = state.detailSeason || (show.seasons[0] && show.seasons[0].season) || 1;
+    const season = show.seasons.find((s) => s.season === seasonNumber) || show.seasons[0];
+    if (!season) {
+      els.episodeList.replaceChildren();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const episode of season.episodes) {
+      const p = progressFor(episode.id);
+      const watched = isWatched(episode.id);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "episode-row";
+      button.dataset.id = episode.id;
+      if (p) button.classList.add("has-progress");
+      if (watched) button.classList.add("is-watched");
+
+      const number = document.createElement("span");
+      number.className = "episode-num";
+      number.textContent = `E${String(episode.episode).padStart(2, "0")}`;
+
+      const body = document.createElement("span");
+      body.className = "episode-body";
+      const title = document.createElement("span");
+      title.className = "episode-title";
+      title.textContent = episode.episodeTitle || episode.title || `Episode ${episode.episode}`;
+      const meta = document.createElement("span");
+      meta.className = "episode-meta";
+      const parts = [];
+      if (runtime(episode.duration)) parts.push(runtime(episode.duration));
+      if (p) parts.push(`Resume ${clock(p.position)}`);
+      else if (watched) parts.push("Watched");
+      if (bytes(episode.size)) parts.push(bytes(episode.size));
+      meta.textContent = parts.join(" · ");
+      body.append(title, meta);
+      if (p) {
+        const bar = document.createElement("span");
+        bar.className = "episode-bar";
+        const fill = document.createElement("i");
+        fill.style.width = `${Math.round(p.ratio * 100)}%`;
+        bar.appendChild(fill);
+        body.appendChild(bar);
+      }
+
+      const action = document.createElement("span");
+      action.className = "episode-action";
+      action.textContent = p ? "Resume" : (watched ? "Replay" : "Play");
+
+      button.append(number, body, action);
+      button.addEventListener("click", () => playItem(episode, {}));
+      frag.appendChild(button);
+    }
+    els.episodeList.replaceChildren(frag);
+  }
+
+  function syncDetailButtons(item) {
+    if (!item) return;
+    els.detailPlayLabel.textContent = playLabelFor(item);
+    const has = inList(item.id);
+    els.detailList.textContent = has ? "In My List" : "My List";
+    els.detailList.setAttribute("aria-pressed", String(has));
+    if (item.seasons) {
+      els.detailWatched.hidden = true;
+      els.detailEpisodes.hidden = false;
+      els.detailEpisodesTitle.textContent = `Episodes · ${item.episodeCount || 0}`;
+      els.detailSeason.replaceChildren();
+      for (const season of item.seasons) {
+        const option = document.createElement("option");
+        option.value = String(season.season);
+        option.textContent = `Season ${season.season}`;
+        els.detailSeason.appendChild(option);
+      }
+      els.detailSeason.value = String(state.detailSeason || item.seasons[0].season);
+      els.detailSeason.parentElement.hidden = item.seasons.length <= 1;
+      renderEpisodeList(item);
+    } else {
+      els.detailWatched.hidden = false;
+      els.detailEpisodes.hidden = true;
+      const watched = isWatched(item.id);
+      els.detailWatched.textContent = watched ? "Mark unwatched" : "Mark watched";
+    }
+  }
+
   async function openDetail(item) {
     state.detailItem = item;
     state.detail = null;
     state.detailFocus = document.activeElement;
+    if (item.seasons) state.detailSeason = item.seasons[0] ? item.seasons[0].season : 1;
 
-    const cached = detailCache.get(item.id);
+    const cached = !item.seasons ? detailCache.get(item.id) : null;
     const base = cached ? cached.item : item;
-
     renderDetailInfo(base);
     renderDetailFacts(base);
-
     els.detailNote.hidden = true;
     els.detailLayer.hidden = false;
     syncLock();
 
-    const tracks = cached ? cached.tracks : fallbackTracks(base);
-    renderDetailTracks(tracks);
+    if (item.seasons) {
+      els.detailTracks.hidden = true;
+      syncDetailButtons(item);
+    } else {
+      renderDetailTracks(cached ? cached.tracks : fallbackTracks(base));
+      syncDetailButtons(base);
+    }
 
     els.detailPlay.onclick = () => {
+      if (item.seasons) {
+        playShow(item);
+        return;
+      }
       const audioValue = els.detailAudio.value === "" ? 0 : Number(els.detailAudio.value);
       const subValue = els.detailSubs.value === "off" || els.detailSubs.value === ""
-        ? null
-        : Number(els.detailSubs.value);
+        ? null : Number(els.detailSubs.value);
       playItem(base, {
         audio: Number.isInteger(audioValue) ? audioValue : 0,
         subtitle: Number.isInteger(subValue) ? subValue : null,
       });
     };
+    els.detailList.onclick = () => toggleList(item.id, item.title);
+    els.detailWatched.onclick = async () => {
+      if (!state.activeProfile || item.seasons) return;
+      const pid = state.activeProfile.id;
+      const watched = !isWatched(item.id);
+      try {
+        await fetch(
+          `/api/profiles/${encodeURIComponent(pid)}/watched/${encodeURIComponent(item.id)}`,
+          { method: watched ? "PUT" : "DELETE" }
+        );
+        if (watched) {
+          state.profileState.watched[item.id] = Date.now() / 1000;
+          delete state.profileState.progress[item.id];
+        } else {
+          delete state.profileState.watched[item.id];
+        }
+        syncDetailButtons(item);
+        renderView();
+      } catch { /* ignore */ }
+    };
+    els.detailSeason.onchange = () => {
+      state.detailSeason = Number(els.detailSeason.value);
+      renderEpisodeList(item);
+    };
 
     els.detail.focus({ preventScroll: true });
     history.pushState({ shelf: "detail", id: item.id }, "");
 
-    if (cached) return;
-
+    if (item.seasons || cached) return;
     try {
       const detail = await fetchDetail(item);
       if (state.detailItem !== item || els.detailLayer.hidden) return;
@@ -636,6 +1325,7 @@
       renderDetailInfo(detail.item);
       renderDetailFacts(detail.item);
       renderDetailTracks(detail.tracks);
+      syncDetailButtons(detail.item);
     } catch (error) {
       if (state.detailItem !== item || els.detailLayer.hidden) return;
       els.detailNote.hidden = false;
@@ -645,13 +1335,19 @@
 
   function closeDetail() {
     if (els.detailLayer.hidden) return;
+    const previous = state.detailFocus;
+    const detailId = state.detailItem ? state.detailItem.id : "";
     els.detailLayer.hidden = true;
     state.detailItem = null;
     state.detail = null;
     syncLock();
-    const focus = state.detailFocus;
     state.detailFocus = null;
-    if (focus && typeof focus.focus === "function") focus.focus({ preventScroll: true });
+    renderView();
+    let target = detailId ? els.grid.querySelector(`[data-id="${detailId}"]`) : null;
+    if (!target && previous && document.contains(previous) && typeof previous.focus === "function") {
+      target = previous;
+    }
+    if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
   }
 
   function requestCloseDetail() {
@@ -659,7 +1355,71 @@
     else closeDetail();
   }
 
-  /* ---------- player ---------- */
+  /* ---------- VLC handoff ---------- */
+
+  function vlcIntentUrl(url) {
+    try {
+      const parsed = new URL(url);
+      const rest = `${parsed.host}${parsed.pathname}${parsed.search}`;
+      return `intent://${rest}#Intent;scheme=${parsed.protocol.replace(":", "")};type=video/*;package=org.videolan.vlc;end`;
+    } catch {
+      return "";
+    }
+  }
+
+  function triggerExternal(url) {
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      window.setTimeout(() => a.remove(), 1000);
+    } catch { /* blocked */ }
+  }
+
+  async function launchVlc(item) {
+    let detail;
+    try {
+      detail = await fetchDetail(item);
+    } catch (error) {
+      UI.toast(error && error.message ? error.message : "Could not reach the stream", { tone: "bad" });
+      return;
+    }
+    const absolute = new URL(detail.directUrl, window.location.origin).toString();
+    const isAndroid = /Android/i.test(navigator.userAgent || "");
+    const vlcUrl = `vlc://${absolute}`;
+    const launchUrl = isAndroid ? (vlcIntentUrl(absolute) || vlcUrl) : vlcUrl;
+    const playlist = new URL(`/api/playlist/${encodeURIComponent(item.id)}.m3u`, window.location.origin).toString();
+
+    els.vlcName.textContent = cardTitle(item);
+    els.vlcRetry.href = launchUrl;
+    els.vlcPlaylist.href = playlist;
+    els.vlcHelp.textContent = isAndroid
+      ? "Handing the stream to VLC on this device. If it did not open, tap Open VLC again."
+      : "Handing the stream to VLC. If nothing opened, allow vlc:// links or download the playlist and open it in VLC.";
+    els.vlcLayer.hidden = false;
+    els.vlcLayer.inert = false;
+    syncLock();
+    els.vlcLayer.querySelector(".vlc-panel").focus({ preventScroll: true });
+    triggerExternal(launchUrl);
+    UI.toast(`Opening in VLC · ${cardTitle(item)}`, { ttl: 3500 });
+
+    els.vlcInbuilt.onclick = () => {
+      closeVlc();
+      openPlayer(item, { forceInbuilt: true });
+    };
+    els.vlcRetry.onclick = () => triggerExternal(launchUrl);
+  }
+
+  function closeVlc() {
+    if (els.vlcLayer.hidden) return;
+    els.vlcLayer.hidden = true;
+    syncLock();
+    if (!els.detailLayer.hidden) els.detail.focus({ preventScroll: true });
+  }
+
+  /* ---------- player (inbuilt) ---------- */
 
   function playerDuration() {
     const player = state.player;
@@ -767,7 +1527,6 @@
     video.querySelectorAll("track").forEach((track) => track.remove());
     state.player.subIndex = Number.isInteger(index) ? index : null;
     if (!item || !Number.isInteger(index)) return;
-
     const tracks = state.player.tracks.subtitles || [];
     const found = tracks.find((track) => track.index === index);
     const track = document.createElement("track");
@@ -786,7 +1545,6 @@
   function fillMenus() {
     const player = state.player;
     const tracks = player.tracks;
-
     els.audio.replaceChildren();
     tracks.audio.forEach((track, index) => {
       const option = document.createElement("option");
@@ -818,6 +1576,12 @@
     const player = state.player;
     const video = els.video;
     const source = player.detail ? player.detail.directUrl : `/api/stream/${encodeURIComponent(item.id)}`;
+    if (player.startAt > 0) {
+      video.addEventListener("loadedmetadata", () => {
+        if (state.player.item !== item) return;
+        try { video.currentTime = player.startAt; } catch { /* not seekable */ }
+      }, { once: true });
+    }
     video.src = source;
     video.load();
     video.playbackRate = Number(els.speed.value) || 1;
@@ -844,14 +1608,12 @@
     const token = player.token;
     clearPlayerError();
     setBuffering(true);
-
     const previous = player.session;
     player.session = null;
     if (previous) {
       await fetch(`/api/player/session/${encodeURIComponent(previous)}`, { method: "DELETE" }).catch(() => {});
     }
     if (seq !== player.sessionSeq || token !== player.token || player.closing) return;
-
     let playlist = "";
     try {
       const response = await fetch("/api/player/session", {
@@ -883,7 +1645,6 @@
       showPlayerError(error && error.message ? error.message : "The player session could not start.");
       return;
     }
-
     attachPlaylist(playlist, autoplay, seq);
   }
 
@@ -900,7 +1661,7 @@
             const text = await response.text();
             if (text.includes("#EXTINF")) return true;
           }
-        } catch { /* session is still writing the playlist */ }
+        } catch { /* still writing */ }
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
       return false;
@@ -910,9 +1671,6 @@
   async function attachPlaylist(url, autoplay, seq) {
     const player = state.player;
     const video = els.video;
-
-    // ffmpeg writes the first segment before the playlist exists. Waiting here
-    // avoids hls.js backing off into a live-edge start on that first 404.
     await playlistReady(url, seq);
     if (seq !== player.sessionSeq || player.closing) return;
 
@@ -946,8 +1704,7 @@
       player.hls = hls;
       hls.on(window.Hls.Events.ERROR, (_event, data) => {
         if (!data || !data.fatal) return;
-        const reason = data.details ? `HLS error: ${data.details}` : "HLS playback failed.";
-        showPlayerError(reason);
+        showPlayerError(data.details ? `HLS error: ${data.details}` : "HLS playback failed.");
       });
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
         setBuffering(false);
@@ -958,7 +1715,6 @@
       video.playbackRate = Number(els.speed.value) || 1;
       return;
     }
-
     if (native) {
       video.src = url;
       video.load();
@@ -966,7 +1722,6 @@
       if (autoplay) video.play().catch(() => setBuffering(false));
       return;
     }
-
     setBuffering(false);
     showPlayerError("This browser cannot play HLS. Open the direct stream instead.");
   }
@@ -980,8 +1735,25 @@
     );
   }
 
-  async function playItem(item, prefs) {
+  function saveCurrentProgress(keepalive = false) {
+    const player = state.player;
+    if (!player.item) return;
+    const duration = playerDuration();
+    const position = playerPosition();
+    if (duration > 0 || position > 5) saveProgress(player.item, position, duration, { keepalive });
+  }
+
+  function playItem(item, prefs) {
     if (!item) return;
+    const options = prefs || {};
+    if (!options.forceInbuilt && state.settings.player === "vlc" && !item.seasons) {
+      launchVlc(item);
+      return;
+    }
+    openPlayer(item, options);
+  }
+
+  async function openPlayer(item, prefs) {
     const options = prefs || {};
     const player = state.player;
     player.token += 1;
@@ -996,6 +1768,9 @@
       player.hls.destroy();
       player.hls = null;
     }
+    window.clearInterval(player.progressTimer);
+
+    const resumeAt = options.resume !== undefined ? options.resume : resumePosition(item);
     player.item = item;
     player.detail = null;
     player.session = null;
@@ -1005,6 +1780,7 @@
     player.subIndex = Number.isInteger(options.subtitle) ? options.subtitle : null;
     player.tracks = fallbackTracks(item);
     player.offset = 0;
+    player.startAt = Math.max(0, Number(resumeAt) || 0);
     player.hlsMode = !item.playableDirect || player.audioIndex > 0;
     player.seekTarget = null;
 
@@ -1021,13 +1797,13 @@
     syncLock();
 
     if (["hevc", "h265", "hevc1"].includes(item.videoCodec) && !hevcSupported()) {
-      els.playerTitle.textContent = item.title;
+      els.playerTitle.textContent = cardTitle(item);
       els.playerSub.textContent = "H.265 / HEVC";
       showPlayerError("This browser cannot decode HEVC. Use the direct stream link in a native player such as Stremio, VLC or mpv.");
       return;
     }
 
-    els.playerTitle.textContent = item.title;
+    els.playerTitle.textContent = cardTitle(item);
     els.playerSub.textContent = metaLine(item);
 
     resetVideo();
@@ -1039,6 +1815,11 @@
     history.pushState({ shelf: "player", id: item.id }, "");
     showHint();
     poke();
+
+    // save the resume point every few seconds while the inbuilt player runs
+    player.progressTimer = window.setInterval(() => {
+      if (!els.player.hidden && !els.video.paused && !state.player.error) saveCurrentProgress(false);
+    }, 5000);
 
     const cached = detailCache.get(item.id);
     if (cached) {
@@ -1056,17 +1837,15 @@
         if (token !== player.token) return;
       }
     }
-
     if (token !== player.token) return;
 
     const tracks = player.tracks;
-    const wantsSession = !item.playableDirect
-      || (player.audioIndex > 0 && tracks.audio.length > 1);
+    const wantsSession = !item.playableDirect || (player.audioIndex > 0 && tracks.audio.length > 1);
     player.hlsMode = wantsSession;
 
     if (wantsSession) {
       mountSubtitles(player.subIndex);
-      await startSession(player.audioIndex, 0);
+      await startSession(player.audioIndex, player.startAt);
     } else {
       startDirect(item, options);
     }
@@ -1074,12 +1853,14 @@
 
   function teardownPlayer() {
     const player = state.player;
+    if (player.item && !player.error) saveCurrentProgress(true);
     player.closing = true;
     player.token += 1;
     player.sessionSeq += 1;
     window.clearTimeout(idleTimer);
     window.clearTimeout(hintTimer);
     window.clearTimeout(player.seekTimer);
+    window.clearInterval(player.progressTimer);
 
     if (player.hls) {
       player.hls.destroy();
@@ -1092,7 +1873,6 @@
       }).catch(() => {});
       player.session = null;
     }
-
     resetVideo();
     setBuffering(false);
     clearPlayerError();
@@ -1104,6 +1884,7 @@
     player.detail = null;
     player.tracks = { audio: [], subtitles: [] };
     player.offset = 0;
+    player.startAt = 0;
     player.hlsMode = false;
     player.seekTarget = null;
     player.seekTimer = null;
@@ -1113,6 +1894,8 @@
     const focus = state.playerFocus;
     state.playerFocus = null;
     if (focus && typeof focus.focus === "function") focus.focus({ preventScroll: true });
+    renderView();
+    if (state.detailItem && !els.detailLayer.hidden) syncDetailButtons(state.detailItem);
   }
 
   function requestClosePlayer() {
@@ -1122,20 +1905,18 @@
   }
 
   function syncLock() {
-    document.body.classList.toggle("locked", !els.player.hidden || !els.detailLayer.hidden);
-    if (shell) shell.inert = !els.player.hidden || !els.detailLayer.hidden;
-    els.detailLayer.inert = !els.player.hidden;
+    const modalOpen = !els.player.hidden || !els.detailLayer.hidden || !els.vlcLayer.hidden;
+    document.body.classList.toggle("locked", modalOpen || !els.gate.hidden);
+    if (shell) shell.inert = modalOpen || !els.gate.hidden;
+    els.detailLayer.inert = !els.player.hidden || !els.vlcLayer.hidden;
   }
 
   /* ---------- player controls ---------- */
 
   function renderProgress() {
     const duration = playerDuration();
-    const current = duration > 0
-      ? Math.min(duration, playerPosition())
-      : playerPosition();
+    const current = duration > 0 ? Math.min(duration, playerPosition()) : playerPosition();
     const percent = duration ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0;
-
     els.timelineFill.style.width = `${percent}%`;
     els.timelineThumb.style.left = `${percent}%`;
     els.cur.textContent = clock(current);
@@ -1171,11 +1952,8 @@
     els.playToggle.setAttribute("aria-label", paused ? "Play" : "Pause");
     els.playToggle.title = paused ? "Play" : "Pause";
     setIcon(els.playIcon, paused ? "M8 5.5 18 12 8 18.5z" : "M8.5 5.5v13M15.5 5.5v13", paused);
-    if (paused) {
-      showControls();
-    } else {
-      poke();
-    }
+    if (paused) showControls();
+    else poke();
   }
 
   function renderVolume() {
@@ -1233,21 +2011,14 @@
   }
 
   function toggleFullscreen() {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else if (els.player.requestFullscreen) {
-      els.player.requestFullscreen().catch(() => {});
-    } else if (els.video.webkitEnterFullscreen) {
-      els.video.webkitEnterFullscreen();
-    }
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if (els.player.requestFullscreen) els.player.requestFullscreen().catch(() => {});
+    else if (els.video.webkitEnterFullscreen) els.video.webkitEnterFullscreen();
   }
 
   function togglePip() {
-    if (document.pictureInPictureElement) {
-      document.exitPictureInPicture().catch(() => {});
-    } else if (els.video.requestPictureInPicture) {
-      els.video.requestPictureInPicture().catch(() => {});
-    }
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+    else if (els.video.requestPictureInPicture) els.video.requestPictureInPicture().catch(() => {});
   }
 
   /* ---------- idle controls ---------- */
@@ -1277,7 +2048,7 @@
     let seen = false;
     try { seen = sessionStorage.getItem("shelf-theater-hint") === "1"; } catch { seen = false; }
     if (seen) return;
-    try { sessionStorage.setItem("shelf-theater-hint", "1"); } catch { /* storage blocked */ }
+    try { sessionStorage.setItem("shelf-theater-hint", "1"); } catch { /* blocked */ }
     els.shortcuts.hidden = false;
     window.clearTimeout(hintTimer);
     hintTimer = window.setTimeout(() => { els.shortcuts.hidden = true; }, 6000);
@@ -1288,26 +2059,21 @@
   function keyboard(event) {
     const playerOpen = !els.player.hidden;
     if (!playerOpen) {
-      if (event.key === "Escape" && !els.detailLayer.hidden) {
-        event.preventDefault();
-        requestCloseDetail();
+      if (event.key === "Escape") {
+        if (!els.vlcLayer.hidden) { event.preventDefault(); closeVlc(); }
+        else if (!els.detailLayer.hidden) { event.preventDefault(); requestCloseDetail(); }
       }
       return;
     }
-
     const target = event.target;
-    const inField = target && typeof target.closest === "function"
-      && target.closest("input, select, textarea");
-    const onControl = target && typeof target.closest === "function"
-      && target.closest("button, a");
-
+    const inField = target && typeof target.closest === "function" && target.closest("input, select, textarea");
+    const onControl = target && typeof target.closest === "function" && target.closest("button, a");
     if (event.key === "Escape") {
       event.preventDefault();
       requestClosePlayer();
       return;
     }
     if (inField) return;
-
     if (event.key === " " || event.key === "k") {
       if (onControl) return;
       event.preventDefault();
@@ -1336,15 +2102,35 @@
   /* ---------- wiring ---------- */
 
   function wire() {
+    for (const button of document.querySelectorAll(".rail-nav [data-view]")) {
+      button.addEventListener("click", () => {
+        state.view = button.dataset.view;
+        state.query = "";
+        els.filter.value = "";
+        renderView();
+        window.scrollTo({ top: 0, behavior: "auto" });
+      });
+    }
+
+    let searchTimer = null;
     els.filter.addEventListener("input", () => {
-      if (state.items.length) renderRails(els.filter.value);
+      state.query = els.filter.value;
+      window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(renderView, 80);
     });
 
-    els.retry.addEventListener("click", loadLibrary);
+    els.retry.addEventListener("click", () => {
+      libraryPromise = null;
+      loadLibrary();
+    });
 
     els.detailBack.addEventListener("click", requestCloseDetail);
     els.detailLayer.addEventListener("click", (event) => {
       if (event.target === els.detailLayer) requestCloseDetail();
+    });
+    els.vlcClose.addEventListener("click", closeVlc);
+    els.vlcLayer.addEventListener("click", (event) => {
+      if (event.target === els.vlcLayer) closeVlc();
     });
 
     els.playToggle.addEventListener("click", togglePlay);
@@ -1353,7 +2139,6 @@
     els.mute.addEventListener("click", toggleMute);
     els.volume.addEventListener("input", () => setVolume(els.volume.value));
     els.closePlayer.addEventListener("click", requestClosePlayer);
-
     els.speed.addEventListener("change", () => {
       els.video.playbackRate = Number(els.speed.value) || 1;
     });
@@ -1411,7 +2196,10 @@
 
     els.video.addEventListener("click", togglePlay);
     els.video.addEventListener("play", renderPlayState);
-    els.video.addEventListener("pause", renderPlayState);
+    els.video.addEventListener("pause", () => {
+      renderPlayState();
+      saveCurrentProgress(false);
+    });
     els.video.addEventListener("timeupdate", renderProgress);
     els.video.addEventListener("durationchange", () => {
       renderProgress();
@@ -1423,7 +2211,10 @@
     els.video.addEventListener("waiting", () => setBuffering(true));
     els.video.addEventListener("playing", () => setBuffering(false));
     els.video.addEventListener("canplay", () => setBuffering(false));
-    els.video.addEventListener("ended", showControls);
+    els.video.addEventListener("ended", () => {
+      showControls();
+      saveCurrentProgress(true);
+    });
     els.video.addEventListener("error", () => {
       if (state.player.closing || !els.video.getAttribute("src")) return;
       const code = els.video.error ? els.video.error.code : 0;
@@ -1444,26 +2235,69 @@
       els.fullscreen.setAttribute("aria-pressed", String(Boolean(document.fullscreenElement)));
       els.fullscreen.setAttribute("aria-label", document.fullscreenElement ? "Exit fullscreen" : "Fullscreen");
     });
-
     if (!document.pictureInPictureEnabled) els.pip.hidden = true;
 
     window.addEventListener("popstate", () => {
       if (!els.player.hidden) teardownPlayer();
       else if (!els.detailLayer.hidden) closeDetail();
     });
-
     window.addEventListener("pagehide", () => {
-      const session = state.player.session;
+      const player = state.player;
+      if (player.item && !player.error) saveCurrentProgress(true);
+      const session = player.session;
       if (!session) return;
       fetch(`/api/player/session/${encodeURIComponent(session)}`, {
         method: "DELETE",
         keepalive: true,
       }).catch(() => {});
     });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden" && !els.player.hidden && !state.player.error) {
+        saveCurrentProgress(true);
+      }
+    });
 
     renderVolume();
   }
 
+  async function loadSettings() {
+    try {
+      const response = await fetch("/api/settings", { headers: { Accept: "application/json" } });
+      if (response.ok) {
+        const data = await response.json();
+        if (data && (data.player === "inbuilt" || data.player === "vlc")) {
+          state.settings.player = data.player;
+        }
+      }
+    } catch { /* defaults to VLC */ }
+  }
+
+  async function ping() {
+    try {
+      const response = await fetch("/api/health", { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error("down");
+      setConnection(true, "Connected");
+    } catch {
+      setConnection(false, "Server offline");
+    }
+  }
+
+  function viewFromHash() {
+    const name = (window.location.hash || "").replace(/^#/, "");
+    if (["movies", "shows", "list", "continue"].includes(name)) state.view = name;
+  }
+
+  viewFromHash();
+  window.addEventListener("hashchange", () => {
+    viewFromHash();
+    renderView();
+  });
+
   wire();
-  loadLibrary();
+  wireProfiles();
+  UI.watchDownloads();
+  loadSettings();
+  ping();
+  loadProfiles().then(() => loadLibrary());
+  window.setInterval(ping, 60000);
 })();

@@ -6,13 +6,18 @@ build/
 dist/
 .venv/
 venv/
+.venv*/
 
 # Test and tooling caches
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
 .coverage
+coverage.xml
 htmlcov/
+.sdd/
+.opencode/
+node_modules/
 
 # Local secrets and runtime state
 .env
@@ -21,6 +26,10 @@ htmlcov/
 .aria2-secret
 stats.json
 *.session
+*.pem
+*.key
+*.tmp
+deploy/
 
 # Proprietary fonts are fetched at setup time, never committed
 static/fonts/*.woff2
@@ -31,7 +40,10 @@ static/fonts/*.woff2
 .DS_Store
 Thumbs.db
 
-# Editors
+# Editors and agent state
 .idea/
 .vscode/
 *.swp
+.claude/
+.codex/
+.agents/
