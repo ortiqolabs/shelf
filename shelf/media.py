@@ -78,12 +78,12 @@ TMDB_IMAGE = "https://image.tmdb.org/t/p"
 CINEMETA = "https://v3-cinemeta.strem.io/meta"
 OMDB_URL = "https://www.omdbapi.com/"
 # bumped when the cache gains fields, so old entries are looked up once more
-CACHE_SCHEMA = 3
+CACHE_SCHEMA = 5
 
 HLS_ROOT = Path(os.environ.get("SHELF_HLS_DIR", "/tmp/shelf-hls"))
 THUMB_ROOT = Path(os.environ.get("SHELF_THUMB_DIR", Path.home() / ".cache" / "shelf-theater" / "thumbs"))
 ART_ROOT = Path(os.environ.get("SHELF_ART_DIR", Path.home() / ".cache" / "shelf-theater" / "art"))
-ART_HOSTS = {"image.tmdb.org", "images.metahub.space"}
+ART_HOSTS = {"image.tmdb.org", "images.metahub.space", "live.metahub.space"}
 SESSION_TTL = 120.0
 MAX_SESSIONS = int(os.environ.get("SHELF_MAX_SESSIONS", "3"))
 LIBRARY_TTL = 15.0
@@ -492,8 +492,36 @@ def _trailer(detail: dict[str, Any]) -> str | None:
     return clips[0]["key"] if clips else None
 
 
+def _best_image(images: Any, kind: str) -> str | None:
+    rows = [row for row in (images or {}).get(kind) or [] if isinstance(row, dict) and row.get("file_path")]
+    if not rows:
+        return None
+    rows.sort(
+        key=lambda row: (
+            row.get("iso_639_1") in ("en", None),
+            int(row.get("width") or 0),
+            int(row.get("vote_average") or 0),
+        ),
+        reverse=True,
+    )
+    return rows[0]["file_path"]
+
+
 def _apply_detail(meta: dict[str, Any], detail: dict[str, Any], route: str) -> None:
     """Copy the fields the detail view shows out of a TMDB detail response."""
+    if detail.get("poster_path") and not meta.get("poster"):
+        meta["poster"] = f"{TMDB_IMAGE}/w342{detail['poster_path']}"
+    if detail.get("backdrop_path") and not meta.get("backdrop"):
+        meta["backdrop"] = f"{TMDB_IMAGE}/w780{detail['backdrop_path']}"
+    images = detail.get("images") or {}
+    if not meta.get("poster"):
+        chosen = _best_image(images, "posters")
+        if chosen:
+            meta["poster"] = f"{TMDB_IMAGE}/w342{chosen}"
+    if not meta.get("backdrop"):
+        chosen = _best_image(images, "backdrops")
+        if chosen:
+            meta["backdrop"] = f"{TMDB_IMAGE}/w780{chosen}"
     meta["description"] = detail.get("overview") or None
     meta["tagline"] = detail.get("tagline") or None
     meta["genres"] = _names(detail.get("genres"))
@@ -512,26 +540,45 @@ def _apply_detail(meta: dict[str, Any], detail: dict[str, Any], route: str) -> N
     meta["trailer"] = _trailer(detail)
 
 
+async def _get_json(
+    client: httpx.AsyncClient, url: str, params: dict[str, Any] | None = None, tries: int = 3
+) -> Any:
+    """GET JSON with a couple of retries; this Pi sees occasional TLS resets."""
+    last: Exception | None = None
+    for attempt in range(tries):
+        try:
+            response = await client.get(url, params=params) if params is not None else await client.get(url)
+            if getattr(response, "status_code", 200) >= 500 and attempt < tries - 1:
+                await asyncio.sleep(0.3 * (attempt + 1))
+                continue
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:
+            last = exc
+            if attempt < tries - 1:
+                await asyncio.sleep(0.3 * (attempt + 1))
+    raise RuntimeError(str(last) if last else "request failed")
+
+
 async def _detail(client: httpx.AsyncClient, route: str, tmdb_id: Any, key: str) -> dict[str, Any]:
     """One TMDB detail call with the extra blocks the view needs."""
-    extra = "credits,release_dates,videos,external_ids"
+    extra = "credits,release_dates,videos,external_ids,images"
     if route != "movie":
-        extra = "credits,content_ratings,videos,external_ids"
-    response = await client.get(
+        extra = "credits,content_ratings,videos,external_ids,images"
+    data = await _get_json(
+        client,
         f"https://api.themoviedb.org/3/{route}/{tmdb_id}",
-        params={"api_key": key, "append_to_response": extra},
+        {"api_key": key, "append_to_response": extra},
     )
-    response.raise_for_status()
-    return response.json() or {}
+    return data or {}
 
 
 async def _imdb_rating(client: httpx.AsyncClient, imdb_id: str, kind: str) -> float | None:
     """IMDb rating from Cinemeta; a failure is not worth a retry."""
     route = "movie" if kind == "movie" else "series"
     try:
-        response = await client.get(f"{CINEMETA}/{route}/{imdb_id}.json")
-        response.raise_for_status()
-        return _number(((response.json() or {}).get("meta") or {}).get("imdbRating"), float)
+        payload = await _get_json(client, f"{CINEMETA}/{route}/{imdb_id}.json", tries=2)
+        return _number(((payload or {}).get("meta") or {}).get("imdbRating"), float)
     except Exception:
         return None
 
@@ -630,6 +677,60 @@ async def _rt_rating(
     return await _rt_scrape(client, title, year)
 
 
+def _kin_meta(raw: dict[str, Any], route: str) -> dict[str, Any]:
+    """Map a Cinemeta meta payload onto Shelf's metadata shape."""
+    meta = _empty_metadata()
+    meta["schema"] = CACHE_SCHEMA
+    meta["description"] = raw.get("description") or None
+    meta["genres"] = [str(g) for g in (raw.get("genres") or raw.get("genre") or []) if g]
+    meta["imdbId"] = raw.get("imdb_id") or None
+    meta["imdbRating"] = _number(raw.get("imdbRating"), float)
+    meta["cast"] = [str(c) for c in (raw.get("cast") or []) if c][:6]
+    meta["director"] = [str(c) for c in (raw.get("director") or []) if c][:3]
+    meta["poster"] = raw.get("poster") or None
+    meta["backdrop"] = raw.get("background") or None
+    trailer = raw.get("trailerStreams") or []
+    for stream in trailer:
+        yt = str(stream.get("ytId") or "")
+        if yt:
+            meta["trailer"] = yt
+            break
+    return meta
+
+
+async def _cinemeta_lookup(
+    client: httpx.AsyncClient, title: str, year: int | None, kind: str
+) -> dict[str, Any]:
+    """Fallback for titles TMDB does not have: Cinemeta poster, background and details."""
+    route = "movie" if kind == "movie" else "series"
+    search_url = f"{CINEMETA}/catalog/{route}/top/search={quote(title)}.json"
+    payload = await _get_json(client, search_url, tries=2)
+    metas = (payload or {}).get("metas") or []
+    want = re.sub(r"[^a-z0-9]+", "", title.lower())
+    matches = [m for m in metas if isinstance(m, dict) and re.sub(r"[^a-z0-9]+", "", str(m.get("name") or "").lower()) == want]
+    if year:
+        same = [m for m in matches if str(m.get("releaseInfo") or m.get("year") or "").startswith(str(year))]
+        matches = same or matches
+    if not matches:
+        return _empty_metadata()
+    best = matches[0]
+    meta = _kin_meta(best, route)
+    imdb_id = str(best.get("id") or "")
+    if imdb_id.startswith("tt"):
+        meta["imdbId"] = imdb_id
+        try:
+            detail = await _get_json(client, f"{CINEMETA}/meta/{route}/{imdb_id}.json", tries=2)
+            payload = (detail or {}).get("meta") or {}
+            merged = _kin_meta({**best, **payload}, route)
+            for name, value in merged.items():
+                if value not in (None, "", []):
+                    meta[name] = value
+        except Exception:
+            pass
+    meta["rtRating"] = await _rt_rating(client, meta.get("imdbId") or "", title, year)
+    return meta
+
+
 async def _lookup(title: str, year: int | None, kind: str) -> dict[str, Any]:
     """Search TMDB once, then enrich from the matched id."""
     key = tmdb_key()
@@ -638,13 +739,15 @@ async def _lookup(title: str, year: int | None, kind: str) -> dict[str, Any]:
     if year:
         params["year" if route == "movie" else "first_air_date_year"] = str(year)
     async with httpx.AsyncClient(timeout=9.0) as client:
-        response = await client.get(f"https://api.themoviedb.org/3/search/{route}", params=params)
-        response.raise_for_status()
-        results = (response.json() or {}).get("results") or []
+        payload = await _get_json(client, f"https://api.themoviedb.org/3/search/{route}", params, tries=2)
+        results = (payload or {}).get("results") or []
         meta = _empty_metadata()
         meta["schema"] = CACHE_SCHEMA
         if not results:
-            return meta
+            try:
+                return await _cinemeta_lookup(client, title, year, kind)
+            except Exception:
+                return meta
         first = results[0] or {}
         poster, backdrop = first.get("poster_path"), first.get("backdrop_path")
         meta["poster"] = f"{TMDB_IMAGE}/w342{poster}" if poster else None
@@ -661,6 +764,17 @@ async def _lookup(title: str, year: int | None, kind: str) -> dict[str, Any]:
             meta["imdbRating"], meta["rtRating"] = await asyncio.gather(
                 _imdb_rating(client, imdb_id, kind), _rt_rating(client, imdb_id, title, year)
             )
+            if not meta.get("backdrop") or not meta.get("poster"):
+                try:
+                    cm_route = "movie" if kind == "movie" else "series"
+                    cm = await _get_json(client, f"{CINEMETA}/meta/{cm_route}/{imdb_id}.json", tries=2)
+                    payload = (cm or {}).get("meta") or {}
+                    if not meta.get("backdrop") and payload.get("background"):
+                        meta["backdrop"] = payload["background"]
+                    if not meta.get("poster") and payload.get("poster"):
+                        meta["poster"] = payload["poster"]
+                except Exception:
+                    pass
         else:
             meta["rtRating"] = await _rt_rating(client, "", title, year)
     return meta
@@ -680,8 +794,11 @@ async def art_for(rel: str, title: str, year: int | None, kind: str) -> dict[str
     try:
         found = await _lookup(title, year, kind)
     except Exception:  # the library must render even when TMDB is unreachable
-        _offline["until"] = time.time() + 60
-        return _empty_metadata()
+        _offline["until"] = time.time() + 30
+        return _cached(known) if isinstance(known, dict) else _empty_metadata()
+    if not any(found.get(field) for field in ("poster", "backdrop", "description", "tmdbRating", "imdbId")):
+        if isinstance(known, dict) and any(known.get(field) for field in ("poster", "backdrop", "description")):
+            return _cached(known)
     cache[rel] = found
     _save_matches()
     return _cached(found)
@@ -1201,10 +1318,26 @@ async def art_proxy(url: str) -> Response:
         return FileResponse(target, media_type=mtype, headers=headers)
     try:
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
-            response = await client.get(url)
+            current = url
+            response = None
+            for _ in range(4):
+                response = await client.get(current)
+                if response.status_code not in (301, 302, 303, 307, 308):
+                    break
+                location = response.headers.get("location") or ""
+                if not location:
+                    break
+                from urllib.parse import urljoin
+
+                current = urljoin(current, location)
+                parsed_next = urlparse(current)
+                if parsed_next.scheme != "https" or parsed_next.netloc not in ART_HOSTS:
+                    raise HTTPException(404, "Artwork unavailable")
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(404, "Artwork unavailable") from exc
-    if response.status_code != 200 or not response.content:
+    if response is None or response.status_code != 200 or not response.content:
         raise HTTPException(404, "Artwork unavailable")
     kind = (response.headers.get("content-type") or mtype).split(";")[0].strip()
     if not kind.startswith("image/"):

@@ -1000,11 +1000,24 @@
       if (index === 0) img.fetchPriority = "high";
       else img.loading = "lazy";
       const backdrop = mediaUrl(item.backdrop);
-      const fallback = item.container
+      const poster = mediaUrl(item.poster);
+      const artFallback = item.container
         ? `/api/thumb/${encodeURIComponent(item.id)}.jpg` : backdropFallback(item);
-      art(img, backdrop || fallback, backdropFallback(item));
+      art(img, backdrop || poster || artFallback, backdropFallback(item));
       const scrim = document.createElement("div");
       scrim.className = "banner-scrim";
+      if (!backdrop) slide.classList.add(poster ? "poster-only" : "no-art");
+      const posterCard = (!backdrop && poster) ? (() => {
+        const figure = document.createElement("figure");
+        figure.className = "banner-poster";
+        const pimg = document.createElement("img");
+        pimg.decoding = "async";
+        pimg.alt = "";
+        pimg.onerror = () => { figure.hidden = true; };
+        pimg.src = poster;
+        figure.appendChild(pimg);
+        return figure;
+      })() : null;
 
       const body = document.createElement("div");
       body.className = "banner-body";
@@ -1100,6 +1113,7 @@
       }
       body.append(kicker, title, meta, chips, overview, ratings, actions);
       slide.append(img, scrim, body);
+      if (posterCard) slide.appendChild(posterCard);
       els.bannerTrack.appendChild(slide);
 
       const dot = document.createElement("button");
@@ -1358,7 +1372,8 @@
     els.detailOverview.hidden = !item.description;
     renderPeople(item);
     renderTrailer(els.detailTrailer, item.trailer);
-    art(els.detailArt, mediaUrl(item.backdrop), backdropFallback(item));
+    const artBackdrop = mediaUrl(item.backdrop) || mediaUrl(item.poster);
+    art(els.detailArt, artBackdrop, backdropFallback(item));
     const poster = posterSources(item);
     art(els.detailPoster, poster.primary, poster.fallback);
   }

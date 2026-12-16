@@ -261,6 +261,17 @@ def test_rt_search_parser_and_original_language():
     assert meta["originalLanguage"] == "hi"
     assert meta["rtRating"] is None
 
+    meta = media._empty_metadata()
+    media._apply_detail(meta, {
+        "poster_path": "/p.jpg",
+        "images": {"backdrops": [
+            {"file_path": "/bd.jpg", "width": 1920, "iso_639_1": "en"},
+            {"file_path": "/bd2.jpg", "width": 1280, "iso_639_1": None},
+        ]},
+    }, "movie")
+    assert meta["poster"] == f"{media.TMDB_IMAGE}/w342/p.jpg"
+    assert meta["backdrop"] == f"{media.TMDB_IMAGE}/w780/bd.jpg"
+
 
 def test_updater_version_comparison():
     from shelf import updater

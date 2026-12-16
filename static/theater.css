@@ -1943,3 +1943,31 @@ body.locked { overflow: hidden; }
   .banner-dots { right: 16px; bottom: 14px; }
   .banner-actions .ghost, .banner-actions .primary { height: 46px; padding: 0 14px; font-size: 14px; }
 }
+
+
+/* official poster shown as the banner art when no backdrop exists */
+.banner-slide.poster-only .banner-art {
+  filter: blur(30px) brightness(0.42) saturate(1.1);
+  transform: scale(1.22);
+}
+.banner-slide.poster-only .banner-body { width: min(680px, 58%); }
+.banner-poster {
+  position: absolute;
+  top: 50%;
+  right: clamp(28px, 7vw, 110px);
+  z-index: 2;
+  transform: translateY(-50%);
+  height: 84%;
+  margin: 0;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  background: var(--surface-2);
+}
+.banner-poster[hidden] { display: none; }
+.banner-poster img { height: 100%; width: auto; aspect-ratio: 2 / 3; object-fit: cover; display: block; }
+@media (max-width: 760px) {
+  .banner-slide.poster-only .banner-body { width: 100%; }
+  .banner-poster { display: none; }
+}
