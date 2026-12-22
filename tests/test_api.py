@@ -116,3 +116,13 @@ def test_retry_without_a_uri_is_rejected():
     response = client_with(fake).post("/api/action", json={"gid": "abc", "action": "retry"})
     assert response.status_code == 400
     assert fake.calls == [("aria2.tellStatus", ["abc", ["files", "status"]])]
+
+
+def test_ui_text_is_gzipped_but_media_is_not():
+    client = TestClient(web.app)
+    js = client.get("/theater.js", headers={"accept-encoding": "gzip"})
+    assert js.status_code == 200 and js.headers.get("content-encoding") == "gzip"
+    page = client.get("/theater", headers={"accept-encoding": "gzip"})
+    assert page.headers.get("content-encoding") == "gzip"
+    icon = client.get("/icon-512.png", headers={"accept-encoding": "gzip"})
+    assert "content-encoding" not in icon.headers

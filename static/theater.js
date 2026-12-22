@@ -1947,10 +1947,24 @@
     })();
   }
 
+  let hlsLoad = null;
+  // hls.js is 400 KB and only MKV playback needs it, so fetch it on first use.
+  function loadHls() {
+    hlsLoad ||= new Promise((resolve) => {
+      const script = document.createElement("script");
+      script.src = "/vendor/hls.min.js";
+      script.onload = script.onerror = () => resolve();
+      document.head.append(script);
+    });
+    return hlsLoad;
+  }
+
   async function attachPlaylist(url, autoplay, seq) {
     const player = state.player;
     const video = els.video;
+    const hlsReady = loadHls();
     await playlistReady(url, seq);
+    await hlsReady;
     if (seq !== player.sessionSeq || player.closing) return;
 
     const settleSeek = () => {

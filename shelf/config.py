@@ -7,7 +7,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = PROJECT_ROOT / "static"
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 GITHUB_REPO = os.environ.get("SHELF_GITHUB_REPO", "ortiqolabs/shelf")
 
 # app-level settings (player, server URL, auto update) and profile state

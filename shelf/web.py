@@ -35,11 +35,13 @@ IDLE_SECONDS = config.IDLE_SECONDS
 
 app = FastAPI(title="Shelf", docs_url=None, redoc_url=None)
 class SelectiveGZip(GZipMiddleware):
-    """Compress JSON library payloads only; media bytes stay untouched."""
+    """Compress JSON payloads and the UI's text files; media bytes stay untouched."""
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "") if scope.get("type") == "http" else ""
-        if not path.startswith(("/api/library", "/api/show/", "/api/media/", "/api/state")):
+        if not (path.startswith(("/api/library", "/api/show/", "/api/media/", "/api/state"))
+                or path.endswith((".js", ".css", ".html", ".svg", ".webmanifest"))
+                or path in ("/", "/theater", "/downloads", "/settings")):
             await self.app(scope, receive, send)
             return
         await super().__call__(scope, receive, send)
