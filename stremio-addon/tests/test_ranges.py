@@ -27,10 +27,6 @@ def main():
     print("range rules ok")
 
 
-if __name__ == "__main__":
-    main()
-
-
 def test_file_iter_crosses_chunks_exactly(tmp_path):
     import asyncio
     data = os.urandom(10_000)
@@ -55,3 +51,7 @@ def test_file_iter_crosses_chunks_exactly(tmp_path):
     for _ in range(20):
         asyncio.run(collect(0, 10_000, close_early=True))
     assert len(os.listdir("/proc/self/fd")) <= before + 1  # no fd leak on early close
+
+
+if __name__ == "__main__":
+    main()

@@ -19,6 +19,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 import urllib.parse
 
@@ -1716,6 +1717,19 @@ async def update_check(force: bool = False) -> dict:
     return dict(result)
 
 
+async def install_requirements() -> None:
+    """A release can add packages; a bare git pull would start without them."""
+    req = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "pip", "install", "-q", "-r", req,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), 900)
+    except Exception:
+        pass
+
+
 @app.get("/update/check")
 async def update_check_route(force: bool = False):
     return JSONResponse(await update_check(force))
@@ -1756,6 +1770,8 @@ async def update_apply_route(request: Request):
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
     updated = old != new
     UPDATE_CACHE["data"] = None
+    if updated:
+        await install_requirements()
     if updated and os.environ.get("SHELF_RESTART_ON_UPDATE", "1") != "0":
         async def restart():
             await asyncio.sleep(1.2)
@@ -1995,12 +2011,23 @@ async def auto_update_loop():
                     )
                     out, _ = await status.communicate()
                     if not out.strip():
+                        async def head() -> bytes:
+                            proc = await asyncio.create_subprocess_exec(
+                                "git", "-C", repo, "rev-parse", "HEAD",
+                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                            )
+                            return (await proc.communicate())[0]
+
+                        before = await head()
                         pull = await asyncio.create_subprocess_exec(
                             "git", "-C", repo, "pull", "--ff-only",
                             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                         )
                         code = await pull.wait()
-                        if code == 0:
+                        # restart only for new code; a release whose commit is not on this
+                        # branch would otherwise restart the service every check
+                        if code == 0 and await head() != before:
+                            await install_requirements()
                             await asyncio.sleep(1)
                             os._exit(0)
         except Exception:
