@@ -13,6 +13,7 @@ import hmac
 from datetime import datetime, timezone
 import html
 import io
+import ipaddress
 import json
 import mimetypes
 import os
@@ -39,7 +40,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 GITHUB_REPO = os.environ.get("SHELF_GITHUB_REPO", "ortiqolabs/shelf")
 RESOLVER = os.environ.get("SHELF_RESOLVER", "https://torrentio.strem.fun").rstrip("/")
 ARIA2_RPC = os.environ.get("SHELF_ARIA2_RPC", "http://127.0.0.1:6800/jsonrpc")
@@ -1809,6 +1810,48 @@ def _clean_base(raw: str, fallback: str) -> str:
     return base.rstrip("/")
 
 
+ACCOUNT_HTML = """  <section class="account" aria-labelledby="acct-title">
+    <h2 id="acct-title">Add to your Stremio account</h2>
+    <p>Installs Shelf on your account, so every device signed in to it, TV included, gets it automatically. Tap an address again to switch.</p>
+    <form id="login" autocomplete="on">
+      <div class="row2">
+        <input id="email" type="email" autocomplete="username" placeholder="Stremio email" aria-label="Stremio email" required>
+        <input id="password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Stremio password" required>
+      </div>
+      <button type="submit" style="margin-top:12px;width:100%">Sign in to Stremio</button>
+    </form>
+    <div id="signed-in" hidden>
+      <div class="targets">{buttons}</div>
+      <button class="ghost" id="sign-out" type="button" style="margin-top:10px;width:100%">Sign out on this browser</button>
+    </div>
+    <p class="status" id="acct-status" role="status" aria-live="polite"></p>
+    <p>Your password goes straight from this browser to Stremio; Shelf never sees it.</p>
+  </section>
+"""
+
+
+MESHNET = ipaddress.ip_network("100.64.0.0/10")  # NordVPN Meshnet / Tailscale CGNAT range
+
+
+def reachable_ips() -> list[tuple[str, str]]:
+    """(label, ip) for this server's addresses a client could use; containers skipped."""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True,
+                             text=True, timeout=2).stdout
+    except Exception:
+        return []
+    found = []
+    for dev, ip in re.findall(r"^\d+:\s+(\S+)\s+inet\s+([\d.]+)/", out, re.M):
+        addr = ipaddress.ip_address(ip)
+        if addr.is_loopback or addr.is_link_local or dev.startswith(("docker", "br-", "veth", "virbr")):
+            continue
+        if addr in MESHNET:
+            found.append(("Meshnet", ip))
+        elif addr.is_private:
+            found.append(("Home network", ip))
+    return found
+
+
 @app.get("/configure")
 async def configure(
     request: Request,
@@ -1828,6 +1871,19 @@ async def configure(
     auto = "0" if str(auto) in ("0", "false", "off") else "1"
     token = encode_cfg({"b": base, "n": label, "p": player, "u": auto == "1"})
     manifest = f"{base}/c/{token}/manifest.json"
+    # one-tap targets for the Stremio account: every address a device might use
+    port = urllib.parse.urlparse(home).port
+    targets, seen = [], set()
+    for tag, url in [
+        (tag, f"http://{ip}:{port}" if port else f"http://{ip}") for tag, ip in reachable_ips()
+    ] + [("This address", base)]:
+        if url in seen:
+            continue
+        seen.add(url)
+        tok = encode_cfg({"b": url, "n": label, "p": player, "u": auto == "1"})
+        host = urllib.parse.urlparse(url).netloc
+        targets.append({"label": tag, "host": host, "url": f"{url}/c/{tok}/manifest.json",
+                        "local": f"/c/{tok}/manifest.json"})
     install = "stremio://" + urllib.parse.quote(manifest, safe="")
     esc = lambda s: html.escape(str(s), quote=True)
     style = """
@@ -1872,10 +1928,93 @@ async def configure(
   .status{margin:10px 0 0;font-size:13px;color:var(--muted);min-height:18px}
   .status[data-tone="ok"]{color:var(--ok)}
   .status[data-tone="bad"]{color:var(--bad)}
+  .account{display:grid;gap:12px;padding:22px;margin-bottom:18px;background:var(--surface);
+           border:1px solid var(--line);border-radius:16px}
+  .account h2{margin:0;font-size:17px;font-weight:600}
+  .account p{margin:0;font-size:13px;color:var(--muted)}
+  .targets{display:grid;gap:10px}
+  [hidden]{display:none !important}
+  .account form{padding:0;border:0;background:none}
+  .targets button{display:flex;justify-content:space-between;align-items:center;padding:0 14px;
+                  background:transparent;color:var(--text);border:1px solid var(--line)}
+  .targets button small{font-weight:400;color:var(--muted)}
+  .targets button[aria-pressed="true"]{border-color:var(--ok);color:var(--ok)}
+  .targets button[aria-pressed="true"]::after{content:"Active";font-size:12px;margin-left:10px}
+  input[type=email],input[type=password]{height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--line);
+         background:#0c0c0d;color:var(--text);font:inherit;font-size:15px}
   @media(max-width:560px){.row2{grid-template-columns:1fr}}
 """
     script = """
 <script>
+const API = "https://api.strem.io/api/", SHELF_ID = "org.shelf.media", KEY = "shelf.stremioAuthKey";
+const TARGETS = JSON.parse(document.getElementById("targets-data").textContent);
+const acctStatus = document.getElementById("acct-status");
+function acctSay(text, tone){ acctStatus.textContent = text || ""; acctStatus.dataset.tone = tone || ""; }
+// talks to Stremio directly from this browser: the password never reaches the Pi
+async function stremio(method, body){
+  const res = await fetch(API + method, {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(body)});
+  const data = await res.json();
+  if (data.error) throw new Error(data.error.message || "Stremio refused the request");
+  return data.result;
+}
+const authKey = () => localStorage.getItem(KEY);
+async function collection(){
+  const result = await stremio("addonCollectionGet", {type: "AddonCollectionGet", authKey: authKey(), update: true});
+  return Array.isArray(result && result.addons) ? result.addons : [];
+}
+function showSignedIn(on){
+  document.getElementById("login").hidden = on;
+  document.getElementById("signed-in").hidden = !on;
+}
+async function refreshCurrent(){
+  try {
+    const mine = (await collection()).find(a => (a.manifest || {}).id === SHELF_ID);
+    for (const b of document.querySelectorAll(".targets button")) {
+      b.setAttribute("aria-pressed", String(Boolean(mine) && mine.transportUrl === TARGETS[b.dataset.i].url));
+    }
+    const hit = mine && TARGETS.find(t => t.url === mine.transportUrl);
+    acctSay(mine ? "On your account: " + (hit ? hit.label + " (" + hit.host + ")" : mine.transportUrl.split("/c/")[0]) : "Shelf is not on your account yet.", mine ? "ok" : "");
+  } catch (err) {
+    if (/session/i.test(err.message)) { localStorage.removeItem(KEY); showSignedIn(false); }
+    acctSay(err.message, "bad");
+  }
+}
+document.getElementById("login").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const btn = event.target.querySelector("button");
+  btn.disabled = true; acctSay("Signing in to Stremio…");
+  try {
+    const result = await stremio("login", {type: "Login", email: document.getElementById("email").value.trim(),
+                                           password: document.getElementById("password").value, facebook: false});
+    localStorage.setItem(KEY, result.authKey);
+    document.getElementById("password").value = "";
+    showSignedIn(true);
+    await refreshCurrent();
+  } catch (err) { acctSay(err.message, "bad"); }
+  btn.disabled = false;
+});
+document.getElementById("sign-out").addEventListener("click", () => {
+  localStorage.removeItem(KEY); showSignedIn(false); acctSay("Signed out on this browser.");
+});
+document.querySelector(".targets").addEventListener("click", async (event) => {
+  const btn = event.target.closest("button[data-i]");
+  if (!btn) return;
+  const target = TARGETS[btn.dataset.i];
+  for (const b of document.querySelectorAll(".targets button")) b.disabled = true;
+  acctSay("Adding Shelf to your Stremio account…");
+  try {
+    // the manifest comes from this page's origin, so it works even when the chosen address is not reachable from here
+    const manifest = await (await fetch(target.local, {cache: "no-store"})).json();
+    const addons = (await collection()).filter(a => (a.manifest || {}).id !== SHELF_ID);
+    const hub = addons.findIndex(a => /watchhub/i.test(((a.manifest || {}).id || "") + " " + ((a.manifest || {}).name || "")));
+    addons.splice(hub >= 0 ? hub + 1 : 0, 0, {transportUrl: target.url, transportName: "", manifest, flags: {}});
+    await stremio("addonCollectionSet", {type: "AddonCollectionSet", authKey: authKey(), addons});
+    await refreshCurrent();
+    acctSay("Done. Every device signed in to this Stremio account gets Shelf via " + target.label + " (" + target.host + ") the next time Stremio opens.", "ok");
+  } catch (err) { acctSay(err.message, "bad"); }
+  for (const b of document.querySelectorAll(".targets button")) b.disabled = false;
+});
+if (authKey()) { showSignedIn(true); refreshCurrent(); }
 const base = document.getElementById("server").value.replace(/[/]+$/, "");
 const pill = document.getElementById("pill");
 const pillText = document.getElementById("pill-text");
@@ -1934,6 +2073,14 @@ document.getElementById("update-apply").addEventListener("click", async () => {
 });
 checkStatus();
 </script>"""
+    buttons = "".join(
+        f'<button type="button" data-i="{i}">Use {esc(t["label"])} <small>{esc(t["host"])}</small></button>'
+        for i, t in enumerate(targets)
+    )
+    account = ACCOUNT_HTML.replace("{buttons}", buttons) + (
+        '<script type="application/json" id="targets-data">'
+        + json.dumps(targets).replace("<", "\\u003c") + "</script>"
+    )
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1946,6 +2093,7 @@ checkStatus();
       <span class="dot" aria-hidden="true"></span><span id="pill-text">Checking…</span>
     </span>
   </header>
+{account}
   <form id="addon-form" method="get" action="/configure" autocomplete="off">
     <label>Server URL
       <input id="server" name="server" type="text" value="{esc(base)}" spellcheck="false"
@@ -1987,6 +2135,9 @@ checkStatus();
 
 @app.get("/")
 async def root(request: Request):
+    # a person typing the bare address lands on settings; tools still get JSON
+    if "text/html" in request.headers.get("accept", ""):
+        return RedirectResponse(f"{base_url(request)}/configure", status_code=302)
     return JSONResponse({
         "addon": cfg_name(request),
         "version": APP_VERSION,

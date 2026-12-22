@@ -188,3 +188,38 @@ def test_imdb_stream_plays_library_copy_or_fetches(monkeypatch):
     assert again.status_code == 302 and queued.count("aria2.addUri") == 1
     assert client.get("/fetch/forged.token", follow_redirects=False).status_code == 400
     assert client.get("/stream/series/tt1160419:1:1.json").json()["streams"] == []
+
+
+def test_configure_offers_one_tap_account_install(monkeypatch):
+    monkeypatch.setattr(app, "reachable_ips", lambda: [("Home network", "192.168.1.11"), ("Meshnet", "100.119.70.72")])
+    client = TestClient(app.app)
+    page = client.get("/configure", headers={"host": "192.168.1.11:7020"}).text
+    assert "Use Home network" in page and "Use Meshnet" in page
+    assert "100.119.70.72:7020" in page and "This address" not in page  # same as the home entry
+    data = page.split('id="targets-data">', 1)[1].split("</script>", 1)[0]
+    import json as _json
+    targets = _json.loads(data)
+    assert [t["label"] for t in targets] == ["Home network", "Meshnet"]
+    assert targets[1]["url"].startswith("http://100.119.70.72:7020/c/")
+    # the local manifest for the meshnet target carries meshnet URLs
+    man = client.get(targets[1]["local"], headers={"host": "192.168.1.11:7020"}).json()
+    assert man["id"] == "org.shelf.media" and man["logo"].startswith("http://100.119.70.72:7020/")
+
+
+def test_bare_address_sends_browsers_to_settings():
+    client = TestClient(app.app)
+    res = client.get("/", headers={"accept": "text/html"}, follow_redirects=False)
+    assert res.status_code == 302 and res.headers["location"].endswith("/configure")
+    assert client.get("/", headers={"accept": "application/json"}).json()["configure"].endswith("/configure")
+
+
+def test_reachable_ips_skips_containers(monkeypatch):
+    sample = (
+        "1: lo    inet 127.0.0.1/8 scope host lo\n"
+        "3: wlan0    inet 192.168.1.11/24 brd 192.168.1.255 scope global wlan0\n"
+        "4: docker0    inet 172.17.0.1/16 scope global docker0\n"
+        "5: br-7f291cd9ebd2    inet 172.18.0.1/16 scope global br-7f\n"
+        "9: nordlynx    inet 100.119.70.72/10 scope global nordlynx\n"
+    )
+    monkeypatch.setattr(app.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": sample})())
+    assert app.reachable_ips() == [("Home network", "192.168.1.11"), ("Meshnet", "100.119.70.72")]

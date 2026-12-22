@@ -21,7 +21,14 @@ Legacy `/manifest.json` URLs keep working.
 
 ## Install
 
-In Stremio: **Addons → Install from URL**
+Easiest: open `http://192.168.1.11:7020` on a phone or laptop, sign in to Stremio
+under **Add to your Stremio account**, and tap an address. Shelf lands on the
+account right after WatchHub, and every device signed in to it (TV included)
+picks it up the next time Stremio opens. Tap **Use Meshnet** before leaving home
+and **Use Home network** when back; the password goes from the browser straight
+to Stremio and never reaches the Pi.
+
+Manual: in Stremio, **Addons → Install from URL**
 
 ```
 http://192.168.1.11:7020/manifest.json
