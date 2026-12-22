@@ -40,7 +40,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 GITHUB_REPO = os.environ.get("SHELF_GITHUB_REPO", "ortiqolabs/shelf")
 RESOLVER = os.environ.get("SHELF_RESOLVER", "https://torrentio.strem.fun").rstrip("/")
 ARIA2_RPC = os.environ.get("SHELF_ARIA2_RPC", "http://127.0.0.1:6800/jsonrpc")
@@ -238,7 +238,7 @@ def cfg_name(request: Request) -> str:
 
 def cfg_player(request: Request) -> str:
     cfg = getattr(request.state, "cfg", None) or {}
-    return "inbuilt" if cfg.get("p") == "inbuilt" else "vlc"
+    return "vlc" if cfg.get("p") == "vlc" else "inbuilt"
 
 
 def poster_url(request: Request, title: str, year, rel: str) -> str:
@@ -1867,7 +1867,7 @@ async def configure(
     home = f"{scheme}://{host}"
     base = _clean_base(server, home)
     label = re.sub(r"[\x00-\x1f]", "", (name or DEFAULT_NAME).strip())[:40] or DEFAULT_NAME
-    player = "inbuilt" if player == "inbuilt" else "vlc"
+    player = "vlc" if player == "vlc" else "inbuilt"
     auto = "0" if str(auto) in ("0", "false", "off") else "1"
     token = encode_cfg({"b": base, "n": label, "p": player, "u": auto == "1"})
     manifest = f"{base}/c/{token}/manifest.json"
@@ -2105,8 +2105,8 @@ checkStatus();
     <div class="row2">
       <label>Default player
         <select name="player">
-          <option value="vlc"{' selected' if player == 'vlc' else ''}>VLC (external)</option>
           <option value="inbuilt"{' selected' if player == 'inbuilt' else ''}>Inbuilt / Stremio player</option>
+          <option value="vlc"{' selected' if player == 'vlc' else ''}>VLC (external)</option>
         </select>
       </label>
       <span class="check">
