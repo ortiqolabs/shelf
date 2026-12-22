@@ -423,6 +423,17 @@ def test_stream_serves_full_file_and_ranges():
     assert head.content == b""
 
 
+def test_stream_large_ranges_are_byte_exact():
+    path, file_id = make_file("Big.mkv")
+    data = os.urandom((1 << 22) * 2 + 12345)
+    path.write_bytes(data)
+    client = TestClient(web.app)
+    assert client.get(f"/api/stream/{file_id}").content == data
+    start = (1 << 22) - 7
+    part = client.get(f"/api/stream/{file_id}", headers={"Range": f"bytes={start}-"})
+    assert part.status_code == 206 and part.content == data[start:]
+
+
 def test_stream_unknown_id_is_404():
     assert TestClient(web.app).get("/api/stream/" + "f" * 16).status_code == 404
 
@@ -527,3 +538,62 @@ def wait_for(client, url, timeout=3.0):
             return response
         time.sleep(0.02)
     return response
+
+
+def _ids(client):
+    data = client.get("/api/library").json()
+    return {m["title"]: m["id"] for m in data["movies"]}, {s["title"]: s["id"] for s in data["shows"]}
+
+
+def test_delete_movie_file_takes_its_subtitles_only():
+    path, _ = make_file("Arrival.2016.1080p.mkv")
+    make_file("Arrival.2016.1080p.en.srt")
+    make_file("Arrival.2016.1080p.mkv.aria2")
+    keep, _ = make_file("Dune.2021.mkv")
+    client = TestClient(web.app)
+    movies, _ = _ids(client)
+    res = client.delete(f"/api/library/{movies['Arrival']}")
+    assert res.status_code == 200 and res.json()["freed"] == 200  # movie + its subtitle
+    root = media.download_dir()
+    assert sorted(p.name for p in root.iterdir()) == [keep.name]
+    assert "Arrival" not in _ids(client)[0]
+
+
+def test_delete_movie_in_release_folder_removes_folder():
+    make_file("Heat (1995) 1080p/Heat.1995.1080p.mkv")
+    make_file("Heat (1995) 1080p/Heat.nfo")
+    make_file("Heat (1995) 1080p/Sample/heat-sample.mkv")
+    client = TestClient(web.app)
+    movies, _ = _ids(client)
+    assert client.delete(f"/api/library/{movies['Heat']}").status_code == 200
+    assert not (media.download_dir() / "Heat (1995) 1080p").exists()
+
+
+def test_delete_movie_keeps_big_unrelated_files_in_shared_folder():
+    make_file("Stuff/Heat.1995.mkv")
+    backup = media.download_dir() / "Stuff" / "backup.img"
+    with backup.open("wb") as fh:
+        fh.truncate(600 * 1024 * 1024)  # sparse: big on paper, free on disk
+    client = TestClient(web.app)
+    movies, _ = _ids(client)
+    assert client.delete(f"/api/library/{movies['Heat']}").status_code == 200
+    assert backup.exists() and not (media.download_dir() / "Stuff" / "Heat.1995.mkv").exists()
+
+
+def test_delete_show_removes_its_folder():
+    make_file("Severance/Season 1/Severance.S01E01.mkv")
+    make_file("Severance/Season 1/Severance.S01E02.mkv")
+    make_file("Severance/poster.jpg")
+    keep, _ = make_file("Dune.2021.mkv")
+    client = TestClient(web.app)
+    _, shows = _ids(client)
+    assert client.delete(f"/api/library/{shows['Severance']}").status_code == 200
+    assert [p.name for p in media.download_dir().iterdir()] == [keep.name]
+
+
+def test_delete_rejects_unknown_and_malformed_ids():
+    make_file("Dune.2021.mkv")
+    client = TestClient(web.app)
+    assert client.delete("/api/library/0000000000000000").status_code == 404
+    assert client.delete("/api/library/..%2F..%2Fetc").status_code in (404, 405)
+    assert client.delete("/api/library/abc", headers={"origin": "http://evil.example"}).status_code == 403

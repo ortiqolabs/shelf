@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Move the Shelf addon to the top of a Stremio account's addon list.
 
-Stremio builds the board from the addon array in your account, in order, and
-installs append to the end. This script rewrites that array with Shelf first.
+Stremio builds the board and orders a title's streams from the addon array in
+your account, and installs append to the end. This script rewrites that array
+with Shelf first, or right after WatchHub when WatchHub is installed.
 
     STREMIO_AUTH_KEY=... python3 tools/stremio-priority.py
     python3 tools/stremio-priority.py --dry-run --key ...
@@ -49,7 +50,18 @@ def prioritize(addons: list[dict], addon_id: str) -> list[dict]:
     target = [a for a in addons if (a.get("manifest") or {}).get("id") == addon_id]
     if not target:
         raise SystemExit(f"stremio: {addon_id} is not installed in this account")
-    return target + [a for a in addons if a is not target[0]]
+    rest = [a for a in addons if a is not target[0]]
+    def is_hub(a: dict) -> bool:
+        m = a.get("manifest") or {}
+        return "watchhub" in f"{m.get('id', '')} {m.get('name', '')}".lower()
+
+    hub = [i for i, a in enumerate(rest) if is_hub(a)]
+    at = hub[0] + 1 if hub else 0
+    return rest[:at] + target[:1] + rest[at:]
+
+
+def ids(addons: list[dict]) -> list[str]:
+    return [(a.get("manifest") or {}).get("id") or "?" for a in addons]
 
 
 def names(addons: list[dict]) -> list[str]:
@@ -68,19 +80,19 @@ def main() -> None:
 
     addons = fetch(args.api, args.key)
     print("before:", " -> ".join(names(addons)))
-    if (addons[0].get("manifest") or {}).get("id") == args.id:
-        print("shelf is already first")
-        return
     reordered = prioritize(addons, args.id)
+    if ids(reordered) == ids(addons):
+        print("shelf is already in place")
+        return
     print("after: ", " -> ".join(names(reordered)))
     if args.dry_run:
         return
     post(args.api, "addonCollectionSet",
          {"type": "AddonCollectionSet", "authKey": args.key, "addons": reordered})
     verified = fetch(args.api, args.key)
-    if (verified[0].get("manifest") or {}).get("id") != args.id:
+    if ids(verified) != ids(reordered):
         raise SystemExit("stremio: reorder did not stick")
-    print("verified: shelf is first")
+    print("verified: shelf is in place")
 
 
 if __name__ == "__main__":

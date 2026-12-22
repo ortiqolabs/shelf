@@ -35,7 +35,7 @@ const STATE_WORD = {
 const LABEL = {
   pause: "Pause",
   resume: "Resume",
-  cancel: "Stop",
+  cancel: "Cancel",
   retry: "Retry",
   delete: "Delete",
 };
@@ -305,9 +305,14 @@ async function act(gid, action) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ gid, action }),
     });
-    if (!r.ok) say((await r.json()).detail || "Action Failed", "error");
+    if (!r.ok) {
+      say((await r.json().catch(() => ({}))).detail || "Action Failed", "error");
+      return false;
+    }
+    return true;
   } catch {
     say("Cannot Reach the Server", "error");
+    return false;
   }
 }
 
@@ -318,8 +323,22 @@ groupsEl.addEventListener("click", (event) => {
   const row = btn.closest(".row");
   const name = row ? row.querySelector(".name").textContent : "this download";
   if (kind === "delete" && !confirm(`Delete "${name}"?\n\nThe file is removed from the shared folder. This cannot be undone.`)) return;
+  // cancel also deletes what was fetched so far, so it asks too
+  if (kind === "cancel" && !confirm(`Cancel "${name}"?\n\nThe partly downloaded file is deleted.`)) return;
+  const gone = kind === "delete" || kind === "cancel";
   btn.disabled = true;
-  act(btn.dataset.gid, kind).finally(() => { btn.disabled = false; });
+  if (gone && row) row.dataset.pending = "true";
+  act(btn.dataset.gid, kind).then((ok) => {
+    if (ok && gone && row) {
+      // drop it now; the next snapshot would, a second later
+      row.remove();
+      rows.delete(btn.dataset.gid);
+      fetch("/api/state").then((r) => r.json()).then(render).catch(() => {});
+    }
+  }).finally(() => {
+    btn.disabled = false;
+    if (row) delete row.dataset.pending;
+  });
 });
 
 $("add-form").addEventListener("submit", async (event) => {

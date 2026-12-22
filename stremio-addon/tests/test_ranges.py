@@ -27,5 +27,31 @@ def main():
     print("range rules ok")
 
 
+def test_file_iter_crosses_chunks_exactly(tmp_path):
+    import asyncio
+    data = os.urandom(10_000)
+    path = tmp_path / "f.bin"
+    path.write_bytes(data)
+
+    async def collect(start, length, close_early=False):
+        out = b""
+        gen = app.file_iter(str(path), start, length, chunk=1024)
+        async for part in gen:
+            out += part
+            if close_early:
+                await gen.aclose()
+                break
+        return out
+
+    assert asyncio.run(collect(0, 10_000)) == data
+    assert asyncio.run(collect(1000, 3333)) == data[1000:4333]
+    assert asyncio.run(collect(9_999, 1)) == data[9_999:]
+    assert asyncio.run(collect(0, 10_000, close_early=True)) == data[:1024]
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(20):
+        asyncio.run(collect(0, 10_000, close_early=True))
+    assert len(os.listdir("/proc/self/fd")) <= before + 1  # no fd leak on early close
+
+
 if __name__ == "__main__":
     main()

@@ -11,8 +11,8 @@
 <link rel="apple-touch-icon" href="/icon-192.png?v=2" />
 <link rel="preload" href="/fonts/google-sans-text-400.woff2" as="font" type="font/woff2" crossorigin />
 <link rel="preload" href="/img/bg.webp" as="image" type="image/webp" />
-<link rel="stylesheet" href="/app.css?v=20" />
-<link rel="stylesheet" href="/theater.css?v=20" />
+<link rel="stylesheet" href="/app.css?v=21" />
+<link rel="stylesheet" href="/theater.css?v=21" />
 <link rel="stylesheet" href="/shell.css?v=3" />
 </head>
 <body class="theater">
@@ -240,6 +240,16 @@
   </div>
 </div>
 
+<dialog class="vlc-panel delete-dialog" id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-help">
+  <h2 id="delete-title">Delete from Shelf?</h2>
+  <p class="vlc-name" id="delete-name"></p>
+  <p class="vlc-help" id="delete-help">This removes it from the server's disk. It cannot be undone.</p>
+  <div class="vlc-actions">
+    <button class="ghost" id="delete-cancel" type="button" autofocus>Cancel</button>
+    <button class="ghost danger" id="delete-confirm" type="button">Delete</button>
+  </div>
+</dialog>
+
 <div class="player" id="player" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-label="Player" tabindex="-1">
   <video id="video" playsinline preload="metadata"></video>
 
@@ -346,7 +356,7 @@
 <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>
 
 <script src="/vendor/hls.min.js"></script>
-<script src="/shell.js?v=4"></script>
-<script src="/theater.js?v=26"></script>
+<script src="/shell.js?v=5"></script>
+<script src="/theater.js?v=27"></script>
 </body>
 </html>

@@ -876,7 +876,55 @@
       else if (item.season) openDetail(item);
       else openDetail(item);
     });
-    return button;
+
+    // a button cannot nest inside the card button, so both sit in one shell
+    const shellEl = document.createElement("div");
+    shellEl.className = "card-shell";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "card-delete";
+    del.setAttribute("aria-label", `Delete ${cardTitle(item)} from Shelf`);
+    del.title = "Delete from Shelf";
+    del.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>';
+    del.addEventListener("click", () => confirmDelete(item, isShow));
+    shellEl.append(button, del);
+    return shellEl;
+  }
+
+  function sizeText(n) {
+    return UI.formatBytes ? UI.formatBytes(n) : `${Math.round(n / 1048576)} MB`;
+  }
+
+  function confirmDelete(item, isShow) {
+    const dialog = $("delete-dialog");
+    const confirmBtn = $("delete-confirm");
+    const count = isShow ? item.episodeCount || 0 : 0;
+    $("delete-name").textContent = cardTitle(item);
+    $("delete-help").textContent = isShow
+      ? `All ${count} episode${count === 1 ? "" : "s"}${item.size ? ` (${sizeText(item.size)})` : ""} will be removed from the server's disk. This cannot be undone.`
+      : `The file${item.size ? ` (${sizeText(item.size)})` : ""} will be removed from the server's disk. This cannot be undone.`;
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = "Delete";
+    $("delete-cancel").onclick = () => dialog.close();
+    dialog.onclick = (event) => { if (event.target === dialog) dialog.close(); };
+    confirmBtn.onclick = async () => {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "Deleting…";
+      try {
+        const response = await fetch(`/api/library/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+        if (!response.ok) throw new Error(await failure(response));
+        const body = await response.json().catch(() => ({}));
+        dialog.close();
+        UI.toast(`Deleted · ${cardTitle(item)}${body.freed ? ` · ${sizeText(body.freed)} freed` : ""}`, { tone: "ok", ttl: 5000 });
+        libraryPromise = null;
+        await loadLibrary();
+      } catch (error) {
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = "Delete";
+        UI.toast(error && error.message ? error.message : "Could not delete", { tone: "bad" });
+      }
+    };
+    dialog.showModal();
   }
 
   function showEmpty(title, body, showLink) {

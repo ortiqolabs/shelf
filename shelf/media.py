@@ -18,7 +18,7 @@ import shutil
 import time
 import xml.sax.saxutils as xml
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -1086,6 +1086,79 @@ async def library() -> dict[str, Any]:
         return result
 
 
+def _remove(targets: list[Path], real_root: Path) -> int:
+    """Delete files or folders inside the library; returns bytes freed."""
+    freed = 0
+    for target in targets:
+        try:
+            real = target.resolve()
+        except OSError:
+            continue
+        if real == real_root or not real.is_relative_to(real_root):
+            continue
+        if real.is_dir():
+            for dirpath, _dirs, names in os.walk(real):
+                freed += sum((Path(dirpath) / n).stat().st_size for n in names
+                             if (Path(dirpath) / n).is_file())
+            shutil.rmtree(real)
+        elif real.exists():
+            freed += real.stat().st_size
+            real.unlink()
+        Path(str(real) + ".aria2").unlink(missing_ok=True)
+        parent = real.parent
+        while parent != real_root and parent.is_relative_to(real_root):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    return freed
+
+
+def _delete_targets(root: Path, files: list[Path], show_id: str | None) -> list[Path]:
+    if show_id:
+        # a show kept in its own folder goes with that folder
+        for parent in files[0].relative_to(root).parents:
+            if parent != Path(".") and item_id(parent.as_posix()) == show_id:
+                return [root / parent]
+        return files
+    movie = files[0]
+    folder = movie.parent
+    if folder != root and _walk(folder) == [movie]:
+        others = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and p != movie)
+        # a release folder (movie + subs, nfo, sample) goes whole; a folder that
+        # also holds sizeable unrelated files keeps them
+        if others < 512 * 1024 * 1024:
+            return [folder]
+    siblings = [p for p in movie.parent.iterdir() if p != movie and p.name.startswith(movie.stem + ".")
+                and p.suffix.lower().lstrip(".") not in VIDEO_EXT]
+    return [movie, *siblings]
+
+
+async def delete_item(target_id: str) -> dict[str, Any]:
+    """Remove a movie, an episode or a whole show from disk."""
+    if not re.fullmatch(r"[0-9a-f]{16}", target_id):
+        raise HTTPException(404, "No such item")
+    root = download_dir()
+    data = await library()
+    show = next((s for s in data.get("shows") or [] if s["id"] == target_id), None)
+    ids = [ep["id"] for season in show["seasons"] for ep in season["episodes"]] if show else [target_id]
+    by_id = {item_id(p.relative_to(root).as_posix()): p for p in await asyncio.to_thread(_walk, root)}
+    files = [by_id[i] for i in ids if i in by_id]
+    if not files:
+        raise HTTPException(404, "No such item")
+
+    def work() -> int:
+        return _remove(_delete_targets(root, files, target_id if show else None), root.resolve())
+
+    try:
+        freed = await asyncio.to_thread(work)
+    except OSError as exc:
+        raise HTTPException(500, f"Could not delete: {exc.strerror or exc}") from exc
+    _library_cache["data"] = None
+    return {"ok": True, "freed": freed}
+
+
 async def show_detail(show_id: str) -> dict[str, Any]:
     """A show and its seasons/episodes."""
     data = await library()
@@ -1147,19 +1220,34 @@ def parse_range(header: str | None, size: int) -> tuple[int, int, int]:
     return start, end, 206
 
 
-def _body(path: Path, start: int, length: int) -> Iterator[bytes]:
+async def _body(path: Path, start: int, length: int) -> AsyncIterator[bytes]:
+    """Bytes of the range, reading the next 4 MB while the current one sends."""
     _active["streams"] += 1
+    fd = os.open(path, os.O_RDONLY)
+    end = start + length
+    if hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(fd, start, length, os.POSIX_FADV_SEQUENTIAL)
+
+    def read(pos: int) -> asyncio.Future:
+        return asyncio.ensure_future(asyncio.to_thread(os.pread, fd, min(1 << 22, end - pos), pos))
+
+    task: asyncio.Future | None = read(start)
     try:
-        with path.open("rb") as fh:
-            fh.seek(start)
-            while length > 0:
-                chunk = fh.read(min(1 << 20, length))
-                if not chunk:
-                    return
-                length -= len(chunk)
-                yield chunk
+        while task is not None:
+            data = await task
+            if not data:
+                task = None
+                break
+            start += len(data)
+            task = read(start) if start < end else None
+            yield data
     finally:
         _active["streams"] -= 1
+        # a read still running in its thread owns the fd until it returns
+        if task is None:
+            os.close(fd)
+        else:
+            task.add_done_callback(lambda _t: os.close(fd))
 
 
 def active_streams() -> int:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -23,7 +24,7 @@ BUCKET = {
 # only these fields travel from aria2 to the browser
 KEEP = (
     "gid status totalLength completedLength downloadSpeed uploadSpeed "
-    "connections numSeeders seeder errorMessage files bittorrent dir"
+    "connections numSeeders seeder errorMessage files bittorrent dir followedBy following"
 ).split()
 
 
@@ -65,7 +66,9 @@ class Aria2:
         rows: list[dict] = []
         for chunk in (active, waiting, stopped):
             if isinstance(chunk, list):
-                rows.extend(shape(item) for item in chunk)
+                # a magnet's metadata step (or a .torrent link) hands off to the real
+                # download; once it has, it is plumbing, not a second entry
+                rows.extend(shape(item) for item in chunk if not item.get("followedBy"))
         speed = int(stat.get("downloadSpeed") or 0) if isinstance(stat, dict) else 0
         return {"items": rows, "speed": speed}
 
@@ -78,11 +81,37 @@ class Aria2:
 
     async def purge(self, gid: str) -> None:
         """Stop the transfer, drop it from the list, delete what it wrote."""
-        paths, _ = await self.files_for(gid)
-        await self.call("aria2.forceRemove", [gid])
-        await self.call("aria2.removeDownloadResult", [gid])
+        fields = ["files", "status", "followedBy", "following", "dir", "bittorrent"]
+        gids, paths, folders = [gid], [], []
+        # a magnet's metadata transfer hands the real download to a follow-up gid
+        for current in gids:
+            status = await self.call("aria2.tellStatus", [current, fields])
+            if not isinstance(status, dict):
+                continue
+            paths += [f.get("path", "") for f in status.get("files") or [] if f.get("path")]
+            name = ((status.get("bittorrent") or {}).get("info") or {}).get("name")
+            if name and status.get("dir") and (status.get("bittorrent") or {}).get("mode") == "multi":
+                folders.append(os.path.join(status["dir"], name))
+            linked = list(status.get("followedBy") or []) + [status.get("following") or ""]
+            gids += [g for g in linked if g and g not in gids][:8]
+        for current in gids:
+            await self.call("aria2.forceRemove", [current])
+        # forceRemove returns at once; aria2 rewrites its .aria2 control file while it
+        # winds down, so deleting before it lets go leaves the control file behind
+        for _ in range(50):
+            states = await asyncio.gather(
+                *(self.call("aria2.tellStatus", [g, ["status"]]) for g in gids)
+            )
+            if all(not isinstance(st, dict) or st.get("status") not in ("active", "waiting", "paused")
+                   for st in states):
+                break
+            await asyncio.sleep(0.1)
+        for current in gids:
+            await self.call("aria2.removeDownloadResult", [current])
         for path in paths:
             safe_unlink(path)
+        for folder in folders:
+            safe_rmdir_tree(folder)
 
 
 def name_of(item: dict) -> str:
@@ -93,6 +122,13 @@ def name_of(item: dict) -> str:
         return torrent_name
 
     files = item.get("files") or []
+    if files and files[0].get("path", "").startswith("[METADATA]"):
+        # still fetching the torrent info: the magnet's dn= is the only name so far
+        for uri in files[0].get("uris") or []:
+            dn = parse_qs(urlparse(uri.get("uri", "")).query).get("dn")
+            if dn and dn[0].strip():
+                return dn[0].strip()[:120]
+        return "Fetching torrent info"
     if len(files) == 1:
         path = files[0].get("path", "")
         if path:
@@ -141,9 +177,14 @@ def summary(items: list[dict]) -> dict:
     return counts
 
 
+def _download_root() -> str:
+    # read per call: the settings page can move the folder without a restart
+    return os.path.realpath(config.conf_value("dir") or config.DOWNLOAD_DIR)
+
+
 def safe_unlink(path: str) -> None:
     """Delete a download, but never outside the configured download folder."""
-    root = os.path.realpath(config.DOWNLOAD_DIR)
+    root = _download_root()
     real = os.path.realpath(path)
     if not real.startswith(root + os.sep):
         return
@@ -159,3 +200,26 @@ def safe_unlink(path: str) -> None:
         except OSError:
             break
         parent = os.path.dirname(parent)
+
+
+def safe_rmdir_tree(folder: str) -> None:
+    """Remove a torrent's folder once its files are gone: only empty dirs and aria2 leftovers."""
+    root = _download_root()
+    real = os.path.realpath(folder)
+    if not real.startswith(root + os.sep):
+        return
+    for dirpath, _dirs, files in os.walk(real, topdown=False):
+        for name in files:
+            if name.endswith(".aria2"):
+                try:
+                    os.unlink(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(dirpath)
+        except OSError:
+            pass
+    try:
+        os.unlink(real + ".aria2")
+    except OSError:
+        pass

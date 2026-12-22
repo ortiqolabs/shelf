@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import time
 from typing import Any
 
@@ -107,6 +108,13 @@ async def apply() -> dict[str, Any]:
         new, _ = await after.communicate()
         updated = old != new
         _cache["data"] = None
+        if updated:
+            # a release can add packages; reinstall so the restart has them
+            install = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "pip", "install", "-q", str(repo),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(install.wait(), 900)
         return {"ok": True, "updated": updated, "output": text[-400:], "restart": updated}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}

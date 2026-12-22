@@ -19,6 +19,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 import urllib.parse
 
@@ -35,13 +36,15 @@ def _v4_first(*args, **kwargs):
 
 socket.getaddrinfo = _v4_first
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 GITHUB_REPO = os.environ.get("SHELF_GITHUB_REPO", "ortiqolabs/shelf")
 RESOLVER = os.environ.get("SHELF_RESOLVER", "https://torrentio.strem.fun").rstrip("/")
 ARIA2_RPC = os.environ.get("SHELF_ARIA2_RPC", "http://127.0.0.1:6800/jsonrpc")
+# shortcut: assumes Stremio's streaming server runs on the playing device at the default port; make it a config field if a client differs
+LOCAL_STREAMER = os.environ.get("SHELF_LOCAL_STREAMER", "http://127.0.0.1:11470").rstrip("/")
 TRACKERS = [
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
@@ -282,7 +285,8 @@ def base_url(request: Request) -> str:
 # ------------------------------------------------------------------ real covers
 
 _matches = None
-_client = httpx.AsyncClient(timeout=8.0)
+# Cloudflare in front of the resolver answers 403 to the default python-httpx agent
+_client = httpx.AsyncClient(timeout=8.0, headers={"User-Agent": f"Shelf/{APP_VERSION}"})
 
 
 def _load_matches():
@@ -618,7 +622,7 @@ async def aria2_open_paths() -> tuple[set[str], bool]:
         for method, args in calls:
             try:
                 res = await _client.post(
-                    "http://127.0.0.1:6800/jsonrpc",
+                    ARIA2_RPC,
                     json={"jsonrpc": "2.0", "id": 1, "method": method,
                           "params": [f"token:{secret}"] + args},
                 )
@@ -831,7 +835,7 @@ async def manifest(request: Request):
             "resources": [
                 {"name": "catalog", "types": ["movie", "series"], "idPrefixes": ["shelf"]},
                 {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["shelf"]},
-                {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["shelf"]},
+                {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["shelf", "tt"]},
                 {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": ["shelf"]},
             ],
             "catalogs": [
@@ -915,9 +919,8 @@ async def catalog(kind: str, cid: str, request: Request, extra: str = ""):
                 norm(title) == norm(existing.get("name", "")) for existing in metas if existing.get("type") == "movie"
             ):
                 continue
-            req_id = REQUEST_PREFIX + sign_request({"k": "movie", "n": title, "y": year, "i": imdb})
             metas.append({
-                "id": req_id,
+                "id": imdb,
                 "type": "movie",
                 "name": title,
                 "poster": item.get("poster") or poster_url(request, title, year or None, title),
@@ -1015,10 +1018,46 @@ async def meta(kind: str, mid: str, request: Request):
     return JSONResponse({"meta": out})
 
 
+async def library_movie(imdb: str) -> str:
+    """Path of the library movie that is this IMDb title, or ''."""
+    movies, _ = await asyncio.to_thread(scan, *await aria2_open_paths())
+    if not movies:
+        return ""
+    # files matched only through TMDB carry no IMDb id, so also compare the
+    # exact title and year Cinemeta gives for this id (still no fuzzy matching)
+    want = ("", "")
+    try:
+        cm = (await get_json(f"{CINEMETA}/meta/movie/{imdb}.json", tries=2)).get("meta") or {}
+        want = (norm(cm.get("name") or ""), _safe_year(cm.get("releaseInfo") or cm.get("year")))
+    except Exception:
+        pass
+    for entry in movies:
+        title, year = clean_title(entry.name)
+        if (await find_cover("movie", title, year, os.path.relpath(entry.path, ROOT))).get("id") == imdb:
+            return entry.path
+        if want[0] and norm(title) == want[0] and (not year or not want[1] or str(year) == want[1]):
+            return entry.path
+    return ""
+
+
 @app.get("/stream/{kind}/{sid}.json")
 async def stream(kind: str, sid: str, request: Request):
     if kind not in ("movie", "series"):
         raise HTTPException(404, "Unknown type")
+    if sid.startswith("tt"):
+        imdb = _safe_imdb(sid)
+        if kind != "movie" or not imdb:
+            return JSONResponse({"streams": []})
+        path = await library_movie(imdb)
+        if not path:
+            tok = urllib.parse.quote(sign_request({"k": "movie", "i": imdb}), safe="")
+            return JSONResponse({"streams": [{
+                "name": "Shelf",
+                "title": "Download to Shelf and play",
+                "url": f"{base_url(request)}/fetch/{tok}",
+                "behaviorHints": {"notWebReady": True},
+            }]})
+        sid = token(os.path.relpath(path, ROOT))
     if sid.startswith(REQUEST_PREFIX):
         payload = verify_request(sid[len(REQUEST_PREFIX):])
         if not payload or payload.get("k") != "movie":
@@ -1112,16 +1151,29 @@ async def subtitles(kind: str, sid: str, request: Request, extra: str = ""):
 # ------------------------------------------------------------------- file data
 
 
-def file_iter(path: str, start: int, length: int, chunk: int = 1 << 21):
-    with open(path, "rb") as fh:
-        fh.seek(start)
-        left = length
-        while left > 0:
-            data = fh.read(min(chunk, left))
+async def file_iter(path: str, start: int, length: int, chunk: int = 1 << 22):
+    """Bytes of path[start:start+length], reading the next chunk while this one sends."""
+    fd = os.open(path, os.O_RDONLY)
+    end = start + length
+    if hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(fd, start, length, os.POSIX_FADV_SEQUENTIAL)
+    read = lambda pos: asyncio.ensure_future(asyncio.to_thread(os.pread, fd, min(chunk, end - pos), pos))
+    task = read(start)
+    try:
+        while task is not None:
+            data = await task
             if not data:
+                task = None
                 break
-            left -= len(data)
+            start += len(data)
+            task = read(start) if start < end else None
             yield data
+    finally:
+        # a read still running in its thread owns the fd until it returns
+        if task is None:
+            os.close(fd)
+        else:
+            task.add_done_callback(lambda _t: os.close(fd))
 
 
 def parse_range(header, size: int) -> tuple[int, int, int]:
@@ -1197,11 +1249,13 @@ async def play(tok: str, name: str, request: Request):
     streams += 1
     body = file_iter(path, start, length)
 
-    def guarded():
-        global streams
+    async def guarded():
+        global streams, last_seen
         try:
-            yield from body
+            async for data in body:
+                yield data
         finally:
+            await body.aclose()
             streams -= 1
             last_seen = time.time()
 
@@ -1425,15 +1479,19 @@ def _stream_score(stream: dict) -> tuple[int, int]:
 
 async def resolve_download(payload: dict) -> tuple[str, str]:
     """Ask the configured resolver for a torrent and return (magnet, label)."""
+    magnet, label, _stream = await best_source(payload)
+    return magnet, label
+
+
+async def best_source(payload: dict) -> tuple[str, str, dict]:
+    """(magnet, label, resolver stream) of the healthiest torrent, or empties."""
     imdb = _safe_imdb(payload.get("i"))
-    if not imdb:
-        return "", ""
-    if not re.match(r"^https?://", RESOLVER):
-        return "", ""
+    if not imdb or not re.match(r"^https?://", RESOLVER):
+        return "", "", {}
     data = await get_json(f"{RESOLVER}/stream/movie/{imdb}.json", tries=2)
     streams = data.get("streams") if isinstance(data, dict) else None
     if not isinstance(streams, list):
-        return "", ""
+        return "", "", {}
     candidates = []
     for stream in streams[:40]:
         if not isinstance(stream, dict):
@@ -1442,12 +1500,43 @@ async def resolve_download(payload: dict) -> tuple[str, str]:
         if not magnet:
             continue
         label = _safe_text(stream.get("title") or stream.get("name") or "Shelf download", 160)
-        candidates.append((_stream_score(stream), magnet, label))
+        candidates.append((_stream_score(stream), magnet, label, stream))
     if not candidates:
-        return "", ""
+        return "", "", {}
     candidates.sort(key=lambda row: row[0], reverse=True)
-    _, magnet, label = candidates[0]
-    return magnet, label
+    _, magnet, label, stream = candidates[0]
+    return magnet, label, stream
+
+
+_fetching: dict[str, tuple[float, str]] = {}
+
+
+@app.api_route("/fetch/{req_tok}", methods=["GET", "HEAD"])
+async def fetch_and_play(req_tok: str, request: Request):
+    """Start the server download, then hand the player to Stremio's own torrent
+    streamer so it plays (with its usual loading screen) while Shelf fetches."""
+    payload = verify_request(req_tok) or {}
+    imdb = _safe_imdb(payload.get("i")) if payload.get("k") == "movie" else ""
+    if not imdb:
+        raise HTTPException(400, "This download link is invalid or has expired")
+    seen = _fetching.get(imdb)
+    if seen and time.time() - seen[0] < 6 * 3600:
+        # players re-request on seek/reconnect; never re-resolve or re-queue
+        return RedirectResponse(seen[1], status_code=302)
+    if not _allowed(request.client.host if request.client else ""):
+        raise HTTPException(429, "Too many download requests, try again later")
+    magnet, _label, picked = await best_source({"i": imdb})
+    info_hash = str(picked.get("infoHash") or "").lower()
+    if not magnet or not re.fullmatch(r"[0-9a-f]{40}", info_hash):
+        raise HTTPException(404, "No download source was found for this title right now")
+    result = await aria2_rpc("aria2.addUri", [[magnet], {"pause": "false"}])
+    if not isinstance(result, str):
+        # still play; aria2 refuses a torrent it already has, which is fine
+        print(f"shelf: aria2 did not queue {imdb}: {result}", flush=True)
+    idx = picked.get("fileIdx")
+    target = f"{LOCAL_STREAMER}/{info_hash}/{idx if isinstance(idx, int) and idx >= 0 else -1}"
+    _fetching[imdb] = (time.time(), target)
+    return RedirectResponse(target, status_code=302)
 
 
 def _page(title: str, body: str, script: str = "") -> Response:
@@ -1628,6 +1717,19 @@ async def update_check(force: bool = False) -> dict:
     return dict(result)
 
 
+async def install_requirements() -> None:
+    """A release can add packages; a bare git pull would start without them."""
+    req = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "pip", "install", "-q", "-r", req,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), 900)
+    except Exception:
+        pass
+
+
 @app.get("/update/check")
 async def update_check_route(force: bool = False):
     return JSONResponse(await update_check(force))
@@ -1668,6 +1770,8 @@ async def update_apply_route(request: Request):
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
     updated = old != new
     UPDATE_CACHE["data"] = None
+    if updated:
+        await install_requirements()
     if updated and os.environ.get("SHELF_RESTART_ON_UPDATE", "1") != "0":
         async def restart():
             await asyncio.sleep(1.2)
@@ -1907,12 +2011,23 @@ async def auto_update_loop():
                     )
                     out, _ = await status.communicate()
                     if not out.strip():
+                        async def head() -> bytes:
+                            proc = await asyncio.create_subprocess_exec(
+                                "git", "-C", repo, "rev-parse", "HEAD",
+                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                            )
+                            return (await proc.communicate())[0]
+
+                        before = await head()
                         pull = await asyncio.create_subprocess_exec(
                             "git", "-C", repo, "pull", "--ff-only",
                             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                         )
                         code = await pull.wait()
-                        if code == 0:
+                        # restart only for new code; a release whose commit is not on this
+                        # branch would otherwise restart the service every check
+                        if code == 0 and await head() != before:
+                            await install_requirements()
                             await asyncio.sleep(1)
                             os._exit(0)
         except Exception:

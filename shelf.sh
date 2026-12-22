@@ -340,7 +340,9 @@ seed-ratio=0
 save-session=$RUN_HOME/.config/aria2/aria2.session
 input-file=$RUN_HOME/.config/aria2/aria2.session
 save-session-interval=30
-force-save=true
+# true would keep finished and removed downloads (and their .aria2 control
+# files) in the session forever; nothing here seeds, so let them go
+force-save=false
 
 summary-interval=0
 console-log-level=warn
@@ -467,6 +469,22 @@ UNIT
 }
 
 ADDON_DIR="$REPO_DIR/stremio-addon"
+
+tune_network() {
+  # Wi-Fi power save delays every ACK, so a 4K stream crawls at a fraction of the link rate
+  command -v nmcli >/dev/null 2>&1 || return 0
+  local conn dev
+  conn="$(nmcli -t -f NAME,TYPE connection show --active | awk -F: '$2=="802-11-wireless"{print $1; exit}')"
+  dev="$(nmcli -t -f DEVICE,TYPE device | awk -F: '$2=="wifi"{print $1; exit}')"
+  [ -n "$conn" ] || return 0
+  log "wifi power save off ($conn)"
+  # global default covers connections made later; the per-connection value covers this one
+  printf '[connection]\nwifi.powersave = 2\n' | write_file /etc/NetworkManager/conf.d/99-shelf-wifi-powersave.conf 644
+  run nmcli connection modify "$conn" 802-11-wireless.powersave 2
+  if [ -n "$dev" ] && command -v iw >/dev/null 2>&1; then
+    run iw dev "$dev" set power_save off || true
+  fi
+}
 
 install_addon() {
   [ -d "$ADDON_DIR" ] || die "stremio-addon is missing from $REPO_DIR"
@@ -769,6 +787,7 @@ do_setup() {
   install_aria2
   install_app
   install_units
+  tune_network
 
   if [ "$DO_SAMBA" = "yes" ]; then
     SHARE_PATH="${SHARE_PATH:-$DOWNLOAD_DIR}"

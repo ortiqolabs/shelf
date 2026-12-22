@@ -679,3 +679,5 @@ main {
 
 /* shell layout overrides for the download page */
 body.theater-shell .stage { max-width: 1680px; }
+
+.row[data-pending="true"] { opacity: 0.5; pointer-events: none; }

@@ -55,3 +55,23 @@ def test_shape_maps_status_to_bucket_and_percent():
 def test_summary_counts_buckets():
     items = [{"bucket": "active"}, {"bucket": "active"}, {"bucket": "done"}, {"bucket": "failed"}]
     assert summary(items) == {"active": 2, "queued": 0, "done": 1, "failed": 1}
+
+
+def test_metadata_stage_is_named_and_hidden_after_handoff():
+    import asyncio
+    from shelf.aria2 import Aria2
+
+    meta = {"gid": "m1", "status": "active", "files": [{"path": "[METADATA]abc", "uris": [
+        {"uri": "magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny"}]}]}
+    assert name_of(meta) == "Big Buck Bunny"
+    assert name_of({"gid": "m2", "files": [{"path": "[METADATA]abc", "uris": []}]}) == "Fetching torrent info"
+
+    done_meta = {**meta, "status": "complete", "followedBy": ["r1"]}
+    real = {"gid": "r1", "status": "active", "following": "m1", "files": [{"path": "/d/Bunny.mkv"}]}
+
+    class Fake(Aria2):
+        async def call(self, method, params=None):
+            return {"aria2.tellActive": [real], "aria2.tellStopped": [done_meta]}.get(method, [])
+
+    rows = asyncio.run(Fake(url="http://x", secret="s").collect())["items"]
+    assert [r["gid"] for r in rows] == ["r1"]
