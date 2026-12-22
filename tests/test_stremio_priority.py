@@ -51,6 +51,13 @@ def test_prioritize_puts_shelf_first_and_keeps_the_rest():
     ]
 
 
+def test_prioritize_goes_right_after_watchhub():
+    hub = {"manifest": {"id": "org.stremio.watchhub", "name": "WatchHub"}, "transportUrl": "https://watchhub/manifest.json"}
+    moved = tool.prioritize([CINEMETA, hub, TRAKT, SHELF], "org.shelf.media")
+    assert [a["manifest"]["name"] for a in moved] == ["Cinemeta", "WatchHub", "Shelf", "Trakt"]
+    assert tool.prioritize(moved, "org.shelf.media") == moved
+
+
 def test_prioritize_is_idempotent():
     once = tool.prioritize([CINEMETA, SHELF, TRAKT], "org.shelf.media")
     twice = tool.prioritize(once, "org.shelf.media")

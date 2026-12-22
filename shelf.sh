@@ -468,6 +468,20 @@ UNIT
 
 ADDON_DIR="$REPO_DIR/stremio-addon"
 
+tune_network() {
+  # Wi-Fi power save delays every ACK, so a 4K stream crawls at a fraction of the link rate
+  command -v nmcli >/dev/null 2>&1 || return 0
+  local conn dev
+  conn="$(nmcli -t -f NAME,TYPE connection show --active | awk -F: '$2=="802-11-wireless"{print $1; exit}')"
+  dev="$(nmcli -t -f DEVICE,TYPE device | awk -F: '$2=="wifi"{print $1; exit}')"
+  [ -n "$conn" ] || return 0
+  log "wifi power save off ($conn)"
+  run nmcli connection modify "$conn" 802-11-wireless.powersave 2
+  if [ -n "$dev" ] && command -v iw >/dev/null 2>&1; then
+    run iw dev "$dev" set power_save off || true
+  fi
+}
+
 install_addon() {
   [ -d "$ADDON_DIR" ] || die "stremio-addon is missing from $REPO_DIR"
   log "stremio addon"
@@ -769,6 +783,7 @@ do_setup() {
   install_aria2
   install_app
   install_units
+  tune_network
 
   if [ "$DO_SAMBA" = "yes" ]; then
     SHARE_PATH="${SHARE_PATH:-$DOWNLOAD_DIR}"

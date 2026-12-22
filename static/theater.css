@@ -1742,6 +1742,39 @@ body.locked { overflow: hidden; }
 }
 @media (max-width: 520px) { .vlc-actions { grid-template-columns: 1fr; } }
 
+/* ---------- delete from shelf ---------- */
+
+.card-shell { position: relative; min-width: 0; }
+.card-delete {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  color: #fff;
+  background: rgba(8, 9, 12, 0.68);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  backdrop-filter: blur(6px);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 160ms var(--ease);
+}
+.card-delete svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.card-shell:hover .card-delete,
+.card-shell:focus-within .card-delete { opacity: 1; }
+.card-delete:hover,
+.card-delete:focus-visible { color: var(--bad); border-color: var(--bad); }
+@media (hover: none) { .card-delete { opacity: 1; } }
+.delete-dialog { color: var(--text); }
+.delete-dialog::backdrop { background: rgba(5, 6, 9, 0.78); backdrop-filter: blur(10px); }
+.delete-dialog .danger { color: var(--bad); border-color: var(--bad); }
+.delete-dialog .danger:hover { background: rgba(243, 154, 154, 0.12); }
+.delete-dialog .danger:disabled { opacity: 0.6; cursor: progress; }
+
 /* ---------- toasts ---------- */
 
 .toast-stack {

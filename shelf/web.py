@@ -484,6 +484,11 @@ async def get_library() -> dict:
     return await media.library()
 
 
+@app.delete("/api/library/{item_id}")
+async def delete_library_item(item_id: str) -> dict:
+    return await media.delete_item(item_id)
+
+
 @app.get("/api/show/{show_id}")
 async def get_show(show_id: str) -> dict:
     return await media.show_detail(show_id)

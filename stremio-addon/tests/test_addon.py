@@ -154,3 +154,37 @@ def test_configure_accepts_bare_ip_and_host_port():
     assert "http://192.168.1.11:5000/c/" in page.text
     page = client.get("/configure", params={"server": "ftp://evil"})
     assert "ftp://evil" not in page.text
+
+
+def test_imdb_stream_plays_library_copy_or_fetches(monkeypatch):
+    async def fake_cover(kind, title, year, key=None):
+        return {"id": "tt1160419" if title == "Dune" else "", "poster": ""}
+
+    async def fake_source(payload):
+        return "magnet:?xt=urn:btih:" + "c" * 40, "x", {"infoHash": "C" * 40, "fileIdx": 2}
+
+    queued = []
+
+    async def fake_rpc(method, params=None):
+        queued.append(method)
+        return "0123456789abcdef"
+
+    monkeypatch.setattr(app, "find_cover", fake_cover)
+    monkeypatch.setattr(app, "best_source", fake_source)
+    monkeypatch.setattr(app, "aria2_rpc", fake_rpc)
+    client = TestClient(app.app)
+    assert "tt" in client.get("/manifest.json").json()["resources"][2]["idPrefixes"]
+
+    have = client.get("/stream/movie/tt1160419.json").json()["streams"]
+    assert any(s.get("url", "").count("/play/") for s in have)
+
+    missing = client.get("/stream/movie/tt0000001.json").json()["streams"]
+    assert len(missing) == 1 and "/fetch/" in missing[0]["url"]
+    fetch_path = missing[0]["url"].split("testserver", 1)[-1]
+    first = client.get(fetch_path, follow_redirects=False)
+    assert first.status_code == 302
+    assert first.headers["location"] == app.LOCAL_STREAMER + "/" + "c" * 40 + "/2"
+    again = client.get(fetch_path, follow_redirects=False)
+    assert again.status_code == 302 and queued.count("aria2.addUri") == 1
+    assert client.get("/fetch/forged.token", follow_redirects=False).status_code == 400
+    assert client.get("/stream/series/tt1160419:1:1.json").json()["streams"] == []

@@ -191,6 +191,8 @@
   }
 
   function activeScope() {
+    const dialog = document.querySelector("dialog[open]");
+    if (dialog) return dialog;
     for (const id of ["vlc-layer", "detail-layer", "profile-gate"]) {
       const layer = document.getElementById(id);
       if (layer && !layer.hidden) return layer;

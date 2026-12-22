@@ -59,6 +59,11 @@ the ones wearing a generated poster. That is the worklist for aliases/overrides.
   folders need `SxxEyy` in the filename to be treated as a show.
 - Stream URLs are absolute and carry the config prefix when present. They are
   built through `base_url(request)`; never hardcode host, port or `/c/`.
+- Search results not on disk use their real IMDb id (`tt…`), never a private id:
+  that is what lets Cinemeta's page open with every addon's streams. Shelf answers
+  `tt` stream ids itself: the library copy if one resolves to that id, otherwise a
+  `/fetch` link that queues aria2 and 302s to Stremio's local streamer
+  (`SHELF_LOCAL_STREAMER`, default `127.0.0.1:11470`) so playback starts at once.
 - Every stream sets `notWebReady: true`. The addon never transcodes; Stremio's
   native player plays raw bytes with range support.
 - `/manifest.json`, `/catalog/*` and `/meta/*` send `Cache-Control: no-store`.
