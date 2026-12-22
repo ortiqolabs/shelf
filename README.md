@@ -297,7 +297,7 @@ Open the addon's `/configure` page (or Stremio's configure button) to set:
   HTTPS domain, so a changed IP only needs updating once here.
 - **Connection status** — live "Connected · N movies · M series" or "Not
   connected" pill with a Test connection button.
-- **Default player** — VLC or inbuilt; controls whether the VLC stream or the
+- **Default player** — inbuilt (Stremio's own player, the default) or VLC; controls whether the VLC stream or the
   direct stream is listed first.
 - **Auto update** and **Check for updates / Update now** — pulls GitHub releases.
 

@@ -59,6 +59,7 @@ def test_stream_exposes_vlc_and_direct_streams():
     names = [s["name"] for s in streams]
     assert "Shelf" in names and "Shelf · VLC" in names
     assert any(s.get("externalUrl", "").startswith("vlc://") for s in streams)
+    assert names[0] == "Shelf"  # Stremio's own player is the default
 
 
 def test_poster_traversal_is_rejected():
